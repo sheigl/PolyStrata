@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,13 @@ namespace strata::vk {
 
 // A Vulkan result as its name ("VK_ERROR_OUT_OF_DEVICE_MEMORY") for error messages.
 const char* result_name(VkResult result);
+
+// vkAllocateMemory returned VK_ERROR_OUT_OF_DEVICE_MEMORY.  Its own type, still a runtime_error, so a caller that can
+// do with less memory (the expert cache) can tell it apart from every other Vulkan failure and retry smaller.
+class DeviceMemoryError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class Device;
 

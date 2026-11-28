@@ -11,6 +11,9 @@ namespace strata::vk {
 namespace {
 
 void check(VkResult result, const char* what) {
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        throw DeviceMemoryError(std::string(what) + ": " + result_name(result));
+    }
     if (result != VK_SUCCESS) {
         throw std::runtime_error(std::string(what) + ": " + result_name(result));
     }

@@ -96,7 +96,7 @@ does not imply that every model or feature works on it.
 | NVIDIA RTX / CUDA | [INSTALL.md](INSTALL.md#what-you-need) |
 | AMD Radeon / HIP | [AMD_HIP.md](AMD_HIP.md); RX 6000 validation differs from newer cards |
 | Intel Arc / SYCL | [INTEL_ARC.md](INTEL_ARC.md); experimental (`--backend sycl`): Linux, built from source, Qwen3.8-Flash-Next only. [INTEL.md](INTEL.md) records source-port details |
-| Vulkan | [VULKAN.md](VULKAN.md); foundation only, no model runs yet (compute runtime, GGUF reader, first decode kernels, router, relative-attention core and the 24-as-48 plan, checked on real Inkling tensors) |
+| Vulkan | [VULKAN.md](VULKAN.md); experimental, not in setup or the server. Inkling 2 Mini and Gemma 4 26B-A4B run on it and generate text; Gemma 4's greedy text matches llama.cpp byte for byte on four prompts. One RX 580: Gemma 4 decodes at 3.05 tok/s with a 69.4% expert-cache hit rate |
 | Apple Silicon / Metal | [MAC.md](MAC.md) |
 | AMD Ryzen AI Max / Strix Halo | [STRIX_HALO.md](STRIX_HALO.md) |
 | Multiple GPUs and older hardware | [MULTI_GPU.md](MULTI_GPU.md), [OLDER_GPUS.md](OLDER_GPUS.md) |

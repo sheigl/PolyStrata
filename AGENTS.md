@@ -16,8 +16,10 @@ The repository has a folder for each part:
   (`engine/src/`, `engine/include/`, `engine/metal/`, `engine/sycl/`); `strata-poly` (`engine/src/poly/`) is PolyStrata's
   own engine for GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder,
   MiniCPM-V and Kolibri 1: [docs/BACKENDS.md](docs/BACKENDS.md), [docs/GLM.md](docs/GLM.md), [docs/ORNITH.md](docs/ORNITH.md),
-  [docs/DEEPSEEK.md](docs/DEEPSEEK.md). `engine/vulkan/` is the start of a Vulkan port (the compute runtime and the first
-  decode kernels, no model yet): [docs/VULKAN.md](docs/VULKAN.md).
+  [docs/DEEPSEEK.md](docs/DEEPSEEK.md). `engine/vulkan/` is PolyStrata's own Vulkan engine port, a project of its own:
+  two models run on it, Inkling 2 Mini and Gemma 4 26B-A4B, with text out, an expert cache and a golden check against
+  llama.cpp: [docs/VULKAN.md](docs/VULKAN.md). It is not part of the root engine build and setup, the server and the
+  Terminal do not know it.
 - **`terminal/`**: setup (`terminal/setup.py`, started by `START-HERE.bat` / `setup.sh` at the top), the Python server
   with an OpenAI- and Anthropic-compatible API and a web page with the Monitor (`terminal/serve/`), `polystrata.py`, and the
   Strata project's Terminal (`strata.py`, `strata_cli/`, `strata_control/`).

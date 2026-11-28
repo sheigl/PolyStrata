@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -1031,49 +1032,141 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
                      static_cast<double>(device.device_local_bytes()) / kMib,
                      static_cast<double>(m.dev_alloc_bytes) / kMib, static_cast<double>(kReserveBytes) / kMib);
     }
-    const uint64_t layer_share = m.n_layers == 0 ? 0 : vram_budget / m.n_layers;
-    uint32_t cache_fallback_layers = 0;   // a share too small for n_used slots: S5 for that layer
-    uint64_t largest_layer_need = 0;      // the bytes the largest layer needs for n_used slots, for the message
-    m.stats.slots_per_layer.assign(m.n_layers, 0);
 
-    // A layer without a cache needs the S5 layout buffer for its expert type: one device buffer per distinct
-    // (type, k, rows), shared by every such layer.
-    const auto slot_for = [&](std::vector<ExpertSlot>& slots, const Mat& weights) -> uint32_t {
-        for (uint32_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].kind == weights.kind && slots[i].k == weights.k && slots[i].rows == weights.rows) {
-                return i;
+    // A diagnostic for the degradation below: with STRATA_VK_EXPERT_ALLOC_FAIL_MIB set, any single expert-arena
+    // allocation larger than that many MiB fails as if vkAllocateMemory had returned VK_ERROR_OUT_OF_DEVICE_MEMORY.
+    // It stands in for a card with less free VRAM than the budget assumed, without taking memory from the other
+    // processes sharing this one; the S5 fallback's own (much smaller) buffers are still allocated.  Unset in normal
+    // use, where a real VK_ERROR_OUT_OF_DEVICE_MEMORY takes the same path.
+    uint64_t inject_limit = 0;
+    if (const char* inject = std::getenv("STRATA_VK_EXPERT_ALLOC_FAIL_MIB")) {
+        const double mib = std::strtod(inject, nullptr);
+        if (mib > 0.0) inject_limit = static_cast<uint64_t>(mib * kMib);
+        std::fprintf(stderr,
+                     "gemma4: diagnostic: STRATA_VK_EXPERT_ALLOC_FAIL_MIB=%s, an expert arena above %.0f MiB fails "
+                     "as if the device were out of memory\n",
+                     inject, mib);
+    }
+
+    // Every arena this section allocated, freed before a retry so a smaller budget starts from what the card
+    // actually has.  dev_alloc_bytes is the model's own running total, so it shrinks with them.
+    const auto release_expert_arenas = [&]() {
+        for (Layer& L : m.stack) {
+            if (L.cache_gu.size() != 0) m.dev_alloc_bytes -= L.cache_gu.size();
+            if (L.cache_down.size() != 0) m.dev_alloc_bytes -= L.cache_down.size();
+            L.cache_gu = Buffer();
+            L.cache_down = Buffer();
+            L.cache = ExpertCache();
+            L.gu_slot = 0;
+            L.down_slot = 0;
+        }
+        for (const ExpertSlot& slot : m.gu_slots) m.dev_alloc_bytes -= slot.device.size();
+        for (const ExpertSlot& slot : m.down_slots) m.dev_alloc_bytes -= slot.device.size();
+        m.gu_slots.clear();
+        m.down_slots.clear();
+        m.stats.slots_per_layer.assign(m.n_layers, 0);
+        m.stats.cache_layers = 0;
+    };
+
+    // The per-layer caches for `budget`, plus the shared S5 layouts for layers whose share is too small for n_used
+    // slots.  A layer's cache is two allocations; a DeviceMemoryError from either leaves the caller to free what this
+    // call built and try half the budget.  It never puts a layer below n_used slots: such a layer falls back whole.
+    const auto allocate_expert_arenas = [&](uint64_t budget, uint32_t* fallback_layers, uint64_t* largest_need) {
+        const uint64_t layer_share = m.n_layers == 0 ? 0 : budget / m.n_layers;
+        *fallback_layers = 0;
+        *largest_need = 0;
+        // A layer without a cache needs the S5 layout buffer for its expert type: one device buffer per distinct
+        // (type, k, rows), shared by every such layer.
+        const auto slot_for = [&](std::vector<ExpertSlot>& slots, const Mat& weights) -> uint32_t {
+            for (uint32_t i = 0; i < slots.size(); ++i) {
+                if (slots[i].kind == weights.kind && slots[i].k == weights.k && slots[i].rows == weights.rows) {
+                    return i;
+                }
+            }
+            ExpertSlot slot;
+            slot.kind = weights.kind;
+            slot.k = weights.k;
+            slot.rows = weights.rows;
+            slot.row_bytes = weights.row_bytes;
+            slot.bytes = static_cast<size_t>(weights.rows) * weights.row_bytes;
+            slot.device = m.dev_buffer(slot.bytes * m.n_used + kPad, any, false);
+            slots.push_back(std::move(slot));
+            return static_cast<uint32_t>(slots.size() - 1);
+        };
+        for (Layer& L : m.stack) {
+            const uint64_t expert_bytes = L.gu.expert_bytes() + L.down.expert_bytes();
+            *largest_need = std::max(*largest_need, expert_bytes * m.n_used);
+            uint64_t slots = expert_bytes == 0 ? 0 : layer_share / expert_bytes;
+            slots = std::min<uint64_t>(slots, m.n_expert);
+            if (slots < m.n_used) {
+                // Fewer slots than picks cannot hold a whole token's picks: S5's path for this layer, with a warning.
+                if (expert_bytes != 0) ++*fallback_layers;
+                slots = 0;
+            }
+            if (slots == 0) {
+                L.gu_slot = slot_for(m.gu_slots, L.gu);
+                L.down_slot = slot_for(m.down_slots, L.down);
+                continue;
+            }
+            const uint64_t cache_gu = slots * L.gu.expert_bytes() + kPad;
+            const uint64_t cache_down = slots * L.down.expert_bytes() + kPad;
+            if (inject_limit != 0 && (cache_gu > inject_limit || cache_down > inject_limit)) {
+                throw DeviceMemoryError("simulated VK_ERROR_OUT_OF_DEVICE_MEMORY: an expert arena wants " +
+                                        std::to_string(cache_gu > cache_down ? cache_gu : cache_down) +
+                                        " bytes, above the " + std::to_string(inject_limit / (1024ull * 1024ull)) +
+                                        " MiB diagnostic limit");
+            }
+            L.cache = ExpertCache(static_cast<uint32_t>(slots), m.n_expert);
+            L.cache_gu = m.dev_buffer(cache_gu, any, false);
+            L.cache_down = m.dev_buffer(cache_down, any, false);
+            m.stats.slots_per_layer[&L - m.stack.data()] = static_cast<uint32_t>(slots);
+            m.stats.cache_layers += 1;
+        }
+    };
+
+    // The automatic budget assumes an otherwise idle card (it cannot know what other processes hold) and the
+    // --expert-vram-mib one may still be too large for what is left.  Rather than abort on vkAllocateMemory's
+    // VK_ERROR_OUT_OF_DEVICE_MEMORY, halve and retry: at 0 the cache is off and every layer uses the S5 path, which
+    // needs only a few tens of MiB.  The successful path allocates exactly once, as before.
+    uint32_t cache_fallback_layers = 0;
+    uint64_t largest_layer_need = 0;
+    uint32_t reductions = 0;
+    const uint64_t wanted_budget = vram_budget;
+    for (;;) {
+        try {
+            release_expert_arenas();
+            allocate_expert_arenas(vram_budget, &cache_fallback_layers, &largest_layer_need);
+            break;
+        } catch (const DeviceMemoryError& error) {
+            release_expert_arenas();
+            if (vram_budget == 0) {
+                throw;   // S5's own buffers do not fit either: there is nothing left to degrade to
+            }
+            const uint64_t next = vram_budget / 2;
+            ++reductions;
+            std::fprintf(stderr,
+                         "gemma4: expert cache: the device is out of memory on a %.0f MiB budget (%s); retrying with "
+                         "%.0f MiB\n",
+                         static_cast<double>(vram_budget) / kMib, error.what(), static_cast<double>(next) / kMib);
+            vram_budget = next;
+            m.stats.vram_budget_bytes = vram_budget;
+            if (vram_budget == 0) {
+                std::fprintf(stderr, "gemma4: expert cache: the budget reached 0; every layer uses S5's path\n");
             }
         }
-        ExpertSlot slot;
-        slot.kind = weights.kind;
-        slot.k = weights.k;
-        slot.rows = weights.rows;
-        slot.row_bytes = weights.row_bytes;
-        slot.bytes = static_cast<size_t>(weights.rows) * weights.row_bytes;
-        slot.device = m.dev_buffer(slot.bytes * m.n_used + kPad, any, false);
-        slots.push_back(std::move(slot));
-        return static_cast<uint32_t>(slots.size() - 1);
-    };
-    for (Layer& L : m.stack) {
-        const uint64_t expert_bytes = L.gu.expert_bytes() + L.down.expert_bytes();
-        largest_layer_need = std::max(largest_layer_need, expert_bytes * m.n_used);
-        uint64_t slots = expert_bytes == 0 ? 0 : layer_share / expert_bytes;
-        slots = std::min<uint64_t>(slots, m.n_expert);
-        if (slots < m.n_used) {
-            // Fewer slots than picks cannot hold a whole token's picks: S5's path for this layer, with a warning.
-            if (expert_bytes != 0) ++cache_fallback_layers;
-            slots = 0;
+    }
+    const uint64_t layer_share = m.n_layers == 0 ? 0 : vram_budget / m.n_layers;
+    if (reductions != 0) {
+        std::fprintf(stderr, "gemma4: expert cache: final budget %.0f MiB (requested %.0f MiB, reduced %u time%s), ",
+                     static_cast<double>(vram_budget) / kMib, static_cast<double>(wanted_budget) / kMib, reductions,
+                     reductions == 1 ? "" : "s");
+        if (m.stats.cache_layers == 0) {
+            std::fprintf(stderr, "every layer uses S5's path\n");
+        } else {
+            std::fprintf(stderr, "%u of %u layers cached, slots/layer", m.stats.cache_layers, m.n_layers);
+            for (const uint32_t slots : m.stats.slots_per_layer) std::fprintf(stderr, " %u", slots);
+            std::fprintf(stderr, "\n");
         }
-        if (slots == 0) {
-            L.gu_slot = slot_for(m.gu_slots, L.gu);
-            L.down_slot = slot_for(m.down_slots, L.down);
-            continue;
-        }
-        L.cache = ExpertCache(static_cast<uint32_t>(slots), m.n_expert);
-        L.cache_gu = m.dev_buffer(slots * L.gu.expert_bytes() + kPad, any, false);
-        L.cache_down = m.dev_buffer(slots * L.down.expert_bytes() + kPad, any, false);
-        m.stats.slots_per_layer[&L - m.stack.data()] = static_cast<uint32_t>(slots);
-        m.stats.cache_layers += 1;
     }
     if (cache_fallback_layers != 0) {
         std::fprintf(stderr,

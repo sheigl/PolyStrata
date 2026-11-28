@@ -254,13 +254,17 @@ text after a picture goes on as many positions later as the picture has lines or
 Gemma 4 counts a picture's rows like text, lets them see each other in its window layers and keeps its full
 layers causal, so it takes a picture in a call of its own (`whole()`). Both are what llama.cpp does.
 
-### Vulkan (foundation, no model yet)
+### Vulkan (a port of its own, two models)
 
-A Vulkan port of the engine lives in `engine/vulkan/`, a project of its own like the SYCL and Metal ones. It has
-the compute runtime, a GGUF reader, the first decode kernels, the expert router, the relative-attention core and
-the 24-as-48 visit plan, checked against synthetic blocks and against real tensors from Inkling 2 Mini. It does not
-run a model yet, and setup, the server and the Terminal do not know it. [VULKAN.md](VULKAN.md) has what works, the
-measured numbers on a Radeon RX 580, the limits of this milestone and the next steps.
+A Vulkan port of the engine lives in `engine/vulkan/`, a project of its own like the SYCL and Metal ones. It has the
+compute runtime, a GGUF reader, the decode kernels, two complete one-token graphs, both tokenizers, a host sampler,
+and — for Gemma 4 — a host preload plus a per-layer device cache for the routed experts. **Inkling 2 Mini** and
+**Gemma 4 26B-A4B** both run and generate text; Gemma 4's greedy text is checked byte for byte against llama.cpp on
+four prompts. On a Radeon RX 580 (8 GB, Polaris10) Gemma 4 decoded at **3.05 tokens/s** with a **69.4% expert-cache
+hit rate**, against llama.cpp's 7.66 tokens/s on 16 CPU threads for the same prompt; Inkling was checked against
+llama.cpp's tokenizer, not with a golden text file. The prompt is still prefilled one token at a time, there is no
+draft head, vision or chat template, and `--ctx` stops at 8192. Setup, the server and the Terminal do not know this
+backend. [VULKAN.md](VULKAN.md) has the command lines, the measured numbers and the limits.
 
 ## How a model is recognized
 

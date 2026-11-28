@@ -1,8 +1,9 @@
 # engine/vulkan - PolyStrata's Vulkan engine port, in its own project like engine/sycl and engine/metal.
 #
-# This is milestone 1: the compute runtime and the first kernels (RMS norm, embedding row, Q8_0 and Q4_K
-# matvec, SwiGLU, residual add) with correctness tests and a benchmark.  It does not load a model yet; see
-# docs/VULKAN.md for what works and what the next milestones are.
+# What began as the compute runtime and the first decode kernels is now two complete one-token graphs: Inkling 2
+# Mini's 48 visits and Gemma 4 26B-A4B's thirty layers, with both tokenizers, a host sampler, a host preload plus a
+# per-layer device cache for Gemma 4's experts, and the golden harness that diffs Gemma 4's greedy text against
+# llama.cpp byte for byte.  See docs/VULKAN.md for the measurements, the command lines and the limits.
 #
 # The build needs the Vulkan loader and headers (find_package(Vulkan)) and glslc, the shader compiler in the
 # Vulkan SDK, at build time.  Nothing is needed at run time except the loader and a driver.
