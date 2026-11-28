@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,7 @@
 #include "add.h"
 #include "attn_gemma4.h"
 #include "embed_q6k.h"
+#include "expert_cache.hpp"
 #include "geglu_mul.h"
 #include "matvec_f32.h"
 #include "matvec_q4_k.h"
@@ -177,9 +179,18 @@ struct Mat {
     const Tensor* tensor = nullptr;
     Buffer device;
 
+    // S6: an expert tensor that was preloaded into host memory (--expert-ram on), or null.  A slice is then a pointer
+    // into that memory and costs no file read and no vector allocation per pick; `row_ptr` is the accessor the hot
+    // path uses, and null tells it to fall back to the file.
+    const uint8_t* host = nullptr;
+
     std::vector<uint8_t> rows_at(uint32_t first, uint32_t count) const {
         return file->read(*tensor, static_cast<uint64_t>(first) * row_bytes, static_cast<uint64_t>(count) * row_bytes);
     }
+    const uint8_t* row_ptr(uint32_t first) const {
+        return host == nullptr ? nullptr : host + static_cast<uint64_t>(first) * row_bytes;
+    }
+    uint64_t expert_bytes() const { return static_cast<uint64_t>(rows) * row_bytes; }
 };
 
 struct Layer {
@@ -197,14 +208,21 @@ struct Layer {
     Buffer attn_norm, post_attention_norm, ffn_norm, pre_ffw_norm_2, post_ffw_norm_1, post_ffw_norm_2, post_ffw_norm;
     Buffer gate_inp_scale, down_exps_scale, q_norm, k_norm;
     Mat attn_q, attn_k, attn_v, attn_output, ffn_gate_inp, ffn_gate, ffn_up, ffn_down;
-    Mat gu, down;   // ffn_gate_up_exps and ffn_down_exps, read from the file per token
-    uint32_t gu_slot = 0;     // which ExpertSlot layout this layer's gate/up tensor has
+    Mat gu, down;   // ffn_gate_up_exps and ffn_down_exps: read per token, or preloaded into host memory (S6)
+    uint32_t gu_slot = 0;     // which ExpertSlot layout this layer's gate/up tensor has (the S5 path only)
     uint32_t down_slot = 0;
     Buffer keys, vals;
+
+    // S6: this layer's own device arena of resident experts and the LRU that decides its hits and misses.  A layer
+    // whose budget does not stretch to `n_used` slots has a default cache (slots() == 0) and uses the S5 path.
+    ExpertCache cache;
+    Buffer cache_gu;     // cache.slots() * gu.expert_bytes() + kPad
+    Buffer cache_down;   // cache.slots() * down.expert_bytes() + kPad
 };
 
-// One expert tensor layout's device slots: `n_used` copies of one expert's rows, back to back.  The file's quant type
-// varies between layers (this file has Q8_0 and Q5_0 down projections), so a layout is keyed by (type, k, rows).
+// One S5 fallback expert layout's device slots: `n_used` copies of one expert's rows, back to back, shared by every
+// layer with the same (type, k, rows) whose cache could not be enabled.  The file's quant type varies between layers
+// (this file has Q8_0 and Q5_0 down projections), so a layout is keyed by (type, k, rows).
 struct ExpertSlot {
     Kind kind = kF32;
     uint32_t k = 0;            // values a row
@@ -251,13 +269,27 @@ struct Gemma4Model::Impl {
 
     // The picked experts' slices, one device buffer per expert layout (see ExpertSlot).  A slot keeps the file's row
     // order inside an expert (704 gate rows, then 704 up rows), so a matvec addresses it with the file's own row
-    // numbering shifted by the slot.
+    // numbering shifted by the slot.  These are the S5 path, used by a layer whose cache is disabled.
     std::vector<ExpertSlot> gu_slots, down_slots;
+
+    // S6 part 1: each layer's two expert tensors, read into host memory once at load in file order (gate/up then
+    // down).  The Mats point into these blobs; a slice costs a pointer and a memcpy, never a read and a vector.  A
+    // deque never moves an element it already holds, so those pointers stay valid while later layers are loaded.
+    std::deque<std::vector<uint8_t>> expert_ram;
+    bool preload_experts = false;
+
+    // S6 part 2: what the model has allocated on the device, so the cache's budget can be the card's memory less it.
+    uint64_t dev_alloc_bytes = 0;
+
+    // Per-pick scratch, sized once at load and reused by every layer and token: which device slot each of the layer's
+    // picks is in, and whether that slot has to be filled first.
+    std::vector<uint32_t> pick_slot;
+    std::vector<uint8_t> pick_miss;
 
     // The one persistent host-visible staging arena the expert slices are gathered into: room for the largest layer's
     // gathered gate/up tensor at `staging_gu_off` and its gathered down tensor at `staging_down_off`, both 16-byte
     // aligned.  It is allocated once at load and refilled with memcpy through its mapping; the copies into the slots
-    // are recorded inside the expert sequence (S5, plan §6).
+    // are recorded inside the expert sequence (S5, plan §6).  With S6's cache only the misses are gathered.
     Buffer staging;
     uint64_t staging_gu_off = 0;
     uint64_t staging_down_off = 0;
@@ -282,6 +314,8 @@ struct Gemma4Model::Impl {
     std::vector<float> f32(const std::string& name, size_t expect) const;
     Buffer upload_bytes(const void* data, size_t bytes);
     Buffer upload_tensor(const Tensor& tensor);
+    Buffer dev_buffer(uint64_t bytes, VkBufferUsageFlags usage, bool host_visible);
+    void preload_expert_tensor(const Tensor& tensor, Mat& out);
     void check_shape(const std::string& name, const Tensor& tensor, uint32_t rows, uint32_t k,
                      uint64_t copies = 1) const;
     Mat mat(const std::string& name, uint32_t rows, uint32_t k);
@@ -299,7 +333,7 @@ struct Gemma4Model::Impl {
     void scale_stream(const Buffer& x, float s);
     void layer_attention(Layer& L, uint32_t pos);
     void layer_ffn_head(Layer& L);
-    void stage_experts(const Layer& L, const std::vector<int32_t>& picked);
+    void stage_experts(Layer& L, const std::vector<int32_t>& picked);
     void copy_experts(const Layer& L);
     void layer_tail(Layer& L);
 };
@@ -345,7 +379,7 @@ std::vector<float> load_optional_scale(const gguf::File& file, const std::string
 Buffer Gemma4Model::Impl::upload_bytes(const void* data, size_t bytes) {
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    Buffer buffer = dev->create_buffer(bytes + (bytes == 0 ? 0 : kPad), usage, false);
+    Buffer buffer = dev_buffer(bytes + (bytes == 0 ? 0 : kPad), usage, false);
     buffer.upload(data, bytes);
     stats.uploads += 1;
     stats.upload_bytes += bytes;
@@ -358,6 +392,28 @@ Buffer Gemma4Model::Impl::upload_tensor(const Tensor& tensor) {
     const std::vector<uint8_t> bytes = file->read(tensor);
     if (bytes.size() != tensor.bytes) throw std::runtime_error("gemma4: short read of " + tensor.name);
     return upload_bytes(bytes.data(), bytes.size());
+}
+
+// Every device-local buffer the model allocates goes through here, so the expert cache's automatic budget can subtract
+// what the model already holds (S6, plan §6: the card's memory less the model's allocations less a reserve).
+Buffer Gemma4Model::Impl::dev_buffer(uint64_t bytes, VkBufferUsageFlags usage, bool host_visible) {
+    Buffer buffer = dev->create_buffer(bytes, usage, host_visible);
+    dev_alloc_bytes += buffer.size();
+    return buffer;
+}
+
+// S6 part 1: read one whole expert tensor into host RAM and point the Mat at it.  The file stores a layer's experts
+// as one contiguous tensor (n_embd x rows x experts), so this is one sequential read of e.g. 2.23 GB, and every later
+// pick is a pointer plus a memcpy.  The blob lives in Impl::expert_ram for the model's lifetime.
+void Gemma4Model::Impl::preload_expert_tensor(const Tensor& tensor, Mat& out) {
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<uint8_t> blob = file->read(tensor);   // the whole tensor, not a slice
+    if (blob.size() != tensor.bytes) throw std::runtime_error("gemma4: short read of " + tensor.name);
+    expert_ram.push_back(std::move(blob));
+    const std::vector<uint8_t>& stored = expert_ram.back();
+    stats.expert_ram_bytes += stored.size();
+    stats.expert_ram_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    out.host = stored.data();
 }
 
 void Gemma4Model::Impl::check_shape(const std::string& name, const Tensor& tensor, uint32_t rows, uint32_t k,
@@ -410,6 +466,7 @@ Mat Gemma4Model::Impl::expert_mat(const std::string& name, uint32_t rows, uint32
     out.row_bytes = row_bytes_of(out.kind, k);
     out.file = file;
     out.tensor = &tensor;
+    if (preload_experts) preload_expert_tensor(tensor, out);
     return out;
 }
 
@@ -509,54 +566,120 @@ void Gemma4Model::Impl::layer_ffn_head(Layer& L) {
     rms(mlp, L.post_ffw_norm_1, mlpn);
 }
 
-// The picked experts' slices, gathered into the persistent staging arena: one host memcpy of each expert's rows into
-// the arena's gate/up region and one into its down region.  Nothing is allocated and nothing is submitted here; the
-// copies into the slots are recorded by copy_experts inside the expert sequence.
+// S6: place the layer's picks, and gather the ones that are not resident.
+//
+// With the cache on, the LRU decides each pick's slot and whether it is a hit.  A hit is an expert already in one of
+// the layer's device slots: nothing is gathered and nothing is copied, and the matvecs read that slot.  A miss has its
+// rows memcpy'd into the persistent staging arena at the pick's own index e (from the host preload when --expert-ram
+// is on, else from the file), and copy_experts copies just those picks into their slots.  With the cache off this is
+// exactly S5: all eight picks are gathered at e and copied into slots 0..7.
 //
 // The invariant that makes one arena safe: it is refilled only after the sequence that copied it has ended AND
 // waited (`sequence_end`'s fence), and the refill happens before the next sequence begins, so the device is never
 // still reading the previous contents while the host overwrites them.  The buffer is HOST_COHERENT, so the writes
 // need no flush; a host write is available to the device at the vkQueueSubmit that follows.
-void Gemma4Model::Impl::stage_experts(const Layer& L, const std::vector<int32_t>& picked) {
-    ExpertSlot& gu = gu_slots[L.gu_slot];
-    ExpertSlot& down = down_slots[L.down_slot];
+void Gemma4Model::Impl::stage_experts(Layer& L, const std::vector<int32_t>& picked) {
+    const uint64_t gu_bytes = L.gu.expert_bytes();
+    const uint64_t down_bytes = L.down.expert_bytes();
     auto* base = static_cast<uint8_t*>(staging.mapped());
+
+    uint32_t misses = 0;
+    if (L.cache.slots() != 0) {
+        const auto& choices = L.cache.plan(picked);
+        for (uint32_t e = 0; e < n_used; ++e) {
+            const uint32_t id = static_cast<uint32_t>(picked[e]);
+            pick_slot[e] = choices[e].slot;
+            pick_miss[e] = choices[e].hit ? 0 : 1;
+            if (choices[e].hit) continue;
+            ++misses;
+            if (const uint8_t* gate_up = L.gu.row_ptr(id * L.gu.rows)) {
+                std::memcpy(base + staging_gu_off + e * gu_bytes, gate_up, gu_bytes);
+            } else {
+                const std::vector<uint8_t> rows = L.gu.rows_at(id * L.gu.rows, L.gu.rows);
+                std::memcpy(base + staging_gu_off + e * gu_bytes, rows.data(), gu_bytes);
+            }
+            if (const uint8_t* down = L.down.row_ptr(id * L.down.rows)) {
+                std::memcpy(base + staging_down_off + e * down_bytes, down, down_bytes);
+            } else {
+                const std::vector<uint8_t> rows = L.down.rows_at(id * L.down.rows, L.down.rows);
+                std::memcpy(base + staging_down_off + e * down_bytes, rows.data(), down_bytes);
+            }
+        }
+        stats.cache_hits += n_used - misses;
+        stats.cache_misses += misses;
+        stats.cache_evictions += L.cache.plan_evictions();
+        stats.gathered_bytes += static_cast<uint64_t>(misses) * (gu_bytes + down_bytes);
+        if (misses != 0) stats.arena_fills += 1;
+        return;
+    }
+
     for (uint32_t e = 0; e < n_used; ++e) {
         const uint32_t id = static_cast<uint32_t>(picked[e]);
         if (id >= n_expert) throw std::runtime_error("gemma4: the router picked expert " + std::to_string(id));
-        const std::vector<uint8_t> gate_up_rows = L.gu.rows_at(id * L.gu.rows, L.gu.rows);
-        std::memcpy(base + staging_gu_off + e * gu.bytes, gate_up_rows.data(), gu.bytes);
-        const std::vector<uint8_t> down_rows = L.down.rows_at(id * L.down.rows, L.down.rows);
-        std::memcpy(base + staging_down_off + e * down.bytes, down_rows.data(), down.bytes);
+        pick_slot[e] = e;   // S5: pick e has its own slot
+        pick_miss[e] = 1;
+        if (const uint8_t* gate_up = L.gu.row_ptr(id * L.gu.rows)) {
+            std::memcpy(base + staging_gu_off + e * gu_bytes, gate_up, gu_bytes);
+        } else {
+            const std::vector<uint8_t> gate_up_rows = L.gu.rows_at(id * L.gu.rows, L.gu.rows);
+            std::memcpy(base + staging_gu_off + e * gu_bytes, gate_up_rows.data(), gu_bytes);
+        }
+        if (const uint8_t* down = L.down.row_ptr(id * L.down.rows)) {
+            std::memcpy(base + staging_down_off + e * down_bytes, down, down_bytes);
+        } else {
+            const std::vector<uint8_t> down_rows = L.down.rows_at(id * L.down.rows, L.down.rows);
+            std::memcpy(base + staging_down_off + e * down_bytes, down_rows.data(), down_bytes);
+        }
     }
+    stats.gathered_bytes += static_cast<uint64_t>(n_used) * (gu_bytes + down_bytes);
     stats.arena_fills += 1;
 }
 
-// The arena into the slots: two copies recorded inside the expert sequence, which the copies' full barrier orders
-// before the matvecs that read the slots.
+// The gathered slices into their slots, inside the expert sequence: the copies' full barrier orders them before the
+// matvecs that read the slots.  The cache path copies one expert's two slices per miss into that pick's slot; the S5
+// path copies the whole arena into slots 0..7 in two copies.  A hit has nothing to copy.
 void Gemma4Model::Impl::copy_experts(const Layer& L) {
+    const uint64_t gu_bytes = L.gu.expert_bytes();
+    const uint64_t down_bytes = L.down.expert_bytes();
+    if (L.cache.slots() != 0) {
+        for (uint32_t e = 0; e < n_used; ++e) {
+            if (pick_miss[e] == 0) continue;
+            const VkDeviceSize slot = pick_slot[e];
+            dev->sequence_copy(staging, staging_gu_off + static_cast<VkDeviceSize>(e) * gu_bytes, L.cache_gu,
+                               slot * gu_bytes, gu_bytes);
+            dev->sequence_copy(staging, staging_down_off + static_cast<VkDeviceSize>(e) * down_bytes, L.cache_down,
+                               slot * down_bytes, down_bytes);
+            stats.copies += 2;
+            stats.copy_bytes += gu_bytes + down_bytes;
+        }
+        return;
+    }
     const ExpertSlot& gu = gu_slots[L.gu_slot];
     const ExpertSlot& down = down_slots[L.down_slot];
-    const VkDeviceSize gu_bytes = gu.bytes * n_used;
-    const VkDeviceSize down_bytes = down.bytes * n_used;
-    dev->sequence_copy(staging, staging_gu_off, gu.device, 0, gu_bytes);
-    dev->sequence_copy(staging, staging_down_off, down.device, 0, down_bytes);
+    const VkDeviceSize gu_slice = gu.bytes * n_used;
+    const VkDeviceSize down_slice = down.bytes * n_used;
+    dev->sequence_copy(staging, staging_gu_off, gu.device, 0, gu_slice);
+    dev->sequence_copy(staging, staging_down_off, down.device, 0, down_slice);
     stats.copies += 2;
-    stats.copy_bytes += gu_bytes + down_bytes;
+    stats.copy_bytes += gu_slice + down_slice;
 }
 
 // The experts' matvecs, their weighted sum, and the tail: two norms and an add, then the layer's scale.  §10 step 4.
+// The rows a pick's matvecs read are its slot's: gate at slot*1408, up at slot*1408 + 704, down at slot*2816 (the
+// layer's own row counts), while the per-pick output buffers stay indexed by the pick's position e.
 void Gemma4Model::Impl::layer_tail(Layer& L) {
-    const ExpertSlot& gu = gu_slots[L.gu_slot];
-    const ExpertSlot& down = down_slots[L.down_slot];
+    const bool cached = L.cache.slots() != 0;
+    const Buffer& gu_device = cached ? L.cache_gu : gu_slots[L.gu_slot].device;
+    const Buffer& down_device = cached ? L.cache_down : down_slots[L.down_slot].device;
     for (uint32_t e = 0; e < n_used; ++e) {
-        mv(gu.device, gu.kind, gu.k, xn2, eg, e_ff, e * gu.rows, 0, e * e_ff);
-        mv(gu.device, gu.kind, gu.k, xn2, eu, e_ff, e * gu.rows + e_ff, 0, e * e_ff);
+        const uint32_t slot = pick_slot[e];
+        mv(gu_device, L.gu.kind, L.gu.k, xn2, eg, e_ff, slot * L.gu.rows, 0, e * e_ff);
+        mv(gu_device, L.gu.kind, L.gu.k, xn2, eu, e_ff, slot * L.gu.rows + e_ff, 0, e * e_ff);
     }
     const PushGeglu geglu{n_used * e_ff};
     dev->sequence_dispatch(kn_geglu, {&eg, &eu, &eh}, &geglu, sizeof(geglu), (n_used * e_ff + 255) / 256);
     for (uint32_t e = 0; e < n_used; ++e) {
-        mv(down.device, down.kind, down.k, eh, ey, n_embd, e * down.rows, e * e_ff, e * n_embd);
+        mv(down_device, L.down.kind, L.down.k, eh, ey, n_embd, pick_slot[e] * L.down.rows, e * e_ff, e * n_embd);
     }
     const PushMoeSum sum{n_embd, n_used};
     dev->sequence_dispatch(kn_sum, {&ey, &wts, &fo}, &sum, sizeof(sum), (n_embd + 255) / 256);
@@ -671,6 +794,34 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     if (file.meta_u64(arch + "embedding_length_per_layer_input", 0) != 0) {
         throw std::runtime_error("gemma4: embedding_length_per_layer_input is not 0; this build implements only the "
                                  "plain Gemma 4 embedding");
+    }
+
+    // --- S6 part 1: the host preload's size, checked before any of it is read
+    //
+    // The experts are 15.1 GB in this file, so preloading is the default on a machine with the RAM for it; the refusal
+    // names the figure and the flag instead of failing halfway through as an allocation error.  --expert-ram off keeps
+    // exactly S5's path: every pick is a file read into a fresh vector.
+    m.preload_experts = params.expert_ram;
+    if (params.expert_ram && params.expert_ram_gb < 0.0) {
+        throw std::runtime_error("gemma4: --expert-ram-gb is negative; it is the host RAM the expert preload may use");
+    }
+    if (m.preload_experts) {
+        uint64_t expert_bytes = 0;
+        for (uint32_t il = 0; il < m.n_layers; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            expert_bytes += m.need(b + "ffn_gate_up_exps.weight").bytes;
+            expert_bytes += m.need(b + "ffn_down_exps.weight").bytes;
+        }
+        const double budget = params.expert_ram_gb * 1024.0 * 1024.0 * 1024.0;
+        if (static_cast<double>(expert_bytes) > budget) {
+            char message[320];
+            std::snprintf(message, sizeof(message),
+                          "gemma4: the expert tensors are %llu bytes (%.1f GiB) but --expert-ram-gb is %.2f; raise "
+                          "--expert-ram-gb, or pass --expert-ram off to read each pick from the file instead",
+                          static_cast<unsigned long long>(expert_bytes),
+                          static_cast<double>(expert_bytes) / (1024.0 * 1024.0 * 1024.0), params.expert_ram_gb);
+            throw std::runtime_error(message);
+        }
     }
 
     // The query head count is one number for every layer; the key/value count and the sliding-window pattern are
@@ -806,8 +957,8 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         const VkBufferUsageFlags kv_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         const uint64_t kv_bytes = sizeof(float) * static_cast<uint64_t>(L.cap) * L.kvl;
-        L.keys = device.create_buffer(kv_bytes, kv_usage, false);
-        L.vals = device.create_buffer(kv_bytes, kv_usage, false);
+        L.keys = m.dev_buffer(kv_bytes, kv_usage, false);
+        L.vals = m.dev_buffer(kv_bytes, kv_usage, false);
         // The caches are not zeroed: qk_rope writes row `pos` (or pos % window) before any attention reads it, and
         // every row the attention reads at `pos` was written by an earlier position of the same sequence.
     }
@@ -815,7 +966,7 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     // --- the working buffers, sized for the widest layer type
     const VkBufferUsageFlags any = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const auto make = [&](size_t floats) { return device.create_buffer(sizeof(float) * floats, any, false); };
+    const auto make = [&](size_t floats) { return m.dev_buffer(sizeof(float) * floats, any, false); };
     uint32_t hq_max = 0;
     uint32_t kvl_max = 0;
     for (const Layer& L : m.stack) {
@@ -848,13 +999,45 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     // no submission, where S4 downloaded from device-local memory through a staging buffer and a queue submit twice a
     // layer.  The kernel writes them through a storage binding; the sequence's trailing barrier plus sequence_end's
     // fence make those writes visible to the host, and the memory is HOST_COHERENT so nothing needs invalidating.
-    m.ids = device.create_buffer(sizeof(int32_t) * m.n_used, any, true);
-    m.wts = device.create_buffer(sizeof(float) * m.n_used, any, true);
+    m.ids = m.dev_buffer(sizeof(int32_t) * m.n_used, any, true);
+    m.wts = m.dev_buffer(sizeof(float) * m.n_used, any, true);
     m.stats.staging_allocations += 2;
     m.logits_full = make(m.vocab);
     m.capped = make(m.vocab);
 
-    // --- the expert slots: one device buffer per distinct expert layout, filled by two copies per layer (S5)
+    // --- S6 part 2: the per-layer device expert arenas
+    //
+    // Budget: what the card has device-local, less everything this model has allocated on it so far (weights, KV
+    // caches, working buffers), less a 768 MiB reserve for the driver, the window system and whatever else shares the
+    // card.  --expert-vram-mib N overrides that with a fixed figure.  Each layer's share is budget / layers, and its
+    // slots are that share divided by the layer's own expert bytes: the down projection is Q8_0 in some layers here
+    // and Q5_0 in others, so two layers can differ.  A budget that comes out at <= 0 disables the cache entirely; a
+    // layer whose share cannot hold a whole token's picks (n_used experts) falls back to S5's path.
+    constexpr uint64_t kReserveBytes = 768ull << 20;
+    constexpr double kMib = 1024.0 * 1024.0;
+    m.stats.vram_device_bytes = device.device_local_bytes();
+    m.stats.vram_model_bytes = m.dev_alloc_bytes;
+    uint64_t vram_budget = 0;
+    if (params.expert_vram_mib != 0) {
+        vram_budget = static_cast<uint64_t>(static_cast<double>(params.expert_vram_mib) * kMib);
+    } else if (device.device_local_bytes() > m.dev_alloc_bytes + kReserveBytes) {
+        vram_budget = device.device_local_bytes() - m.dev_alloc_bytes - kReserveBytes;
+    }
+    m.stats.vram_budget_bytes = vram_budget;
+    if (vram_budget == 0) {
+        std::fprintf(stderr,
+                     "gemma4: the expert cache is off (budget 0: %.0f MiB device-local, %.0f MiB already used by the "
+                     "model, %.0f MiB reserve); every pick uses S5's gather-and-copy path\n",
+                     static_cast<double>(device.device_local_bytes()) / kMib,
+                     static_cast<double>(m.dev_alloc_bytes) / kMib, static_cast<double>(kReserveBytes) / kMib);
+    }
+    const uint64_t layer_share = m.n_layers == 0 ? 0 : vram_budget / m.n_layers;
+    uint32_t cache_fallback_layers = 0;   // a share too small for n_used slots: S5 for that layer
+    uint64_t largest_layer_need = 0;      // the bytes the largest layer needs for n_used slots, for the message
+    m.stats.slots_per_layer.assign(m.n_layers, 0);
+
+    // A layer without a cache needs the S5 layout buffer for its expert type: one device buffer per distinct
+    // (type, k, rows), shared by every such layer.
     const auto slot_for = [&](std::vector<ExpertSlot>& slots, const Mat& weights) -> uint32_t {
         for (uint32_t i = 0; i < slots.size(); ++i) {
             if (slots[i].kind == weights.kind && slots[i].k == weights.k && slots[i].rows == weights.rows) {
@@ -867,13 +1050,37 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         slot.rows = weights.rows;
         slot.row_bytes = weights.row_bytes;
         slot.bytes = static_cast<size_t>(weights.rows) * weights.row_bytes;
-        slot.device = device.create_buffer(slot.bytes * m.n_used + kPad, any, false);
+        slot.device = m.dev_buffer(slot.bytes * m.n_used + kPad, any, false);
         slots.push_back(std::move(slot));
         return static_cast<uint32_t>(slots.size() - 1);
     };
     for (Layer& L : m.stack) {
-        L.gu_slot = slot_for(m.gu_slots, L.gu);
-        L.down_slot = slot_for(m.down_slots, L.down);
+        const uint64_t expert_bytes = L.gu.expert_bytes() + L.down.expert_bytes();
+        largest_layer_need = std::max(largest_layer_need, expert_bytes * m.n_used);
+        uint64_t slots = expert_bytes == 0 ? 0 : layer_share / expert_bytes;
+        slots = std::min<uint64_t>(slots, m.n_expert);
+        if (slots < m.n_used) {
+            // Fewer slots than picks cannot hold a whole token's picks: S5's path for this layer, with a warning.
+            if (expert_bytes != 0) ++cache_fallback_layers;
+            slots = 0;
+        }
+        if (slots == 0) {
+            L.gu_slot = slot_for(m.gu_slots, L.gu);
+            L.down_slot = slot_for(m.down_slots, L.down);
+            continue;
+        }
+        L.cache = ExpertCache(static_cast<uint32_t>(slots), m.n_expert);
+        L.cache_gu = m.dev_buffer(slots * L.gu.expert_bytes() + kPad, any, false);
+        L.cache_down = m.dev_buffer(slots * L.down.expert_bytes() + kPad, any, false);
+        m.stats.slots_per_layer[&L - m.stack.data()] = static_cast<uint32_t>(slots);
+        m.stats.cache_layers += 1;
+    }
+    if (cache_fallback_layers != 0) {
+        std::fprintf(stderr,
+                     "gemma4: expert cache: %u of %u layers use S5's path (a layer's share of the budget is %.1f MiB, "
+                     "but its %u expert slots need up to %.1f MiB)\n",
+                     cache_fallback_layers, m.n_layers, static_cast<double>(layer_share) / kMib, m.n_used,
+                     static_cast<double>(largest_layer_need) / kMib);
     }
 
     // --- the one staging arena for the expert uploads
@@ -881,18 +1088,25 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     // Two regions, room for the largest layer's two gathered tensors (this file: 8 x 2.230 MB gate/up, 8 x 2.106 MB
     // down, so about 35 MB).  Only one layer's slices are ever in flight, so a down layout that is smaller than the
     // largest reuses the same region.  The copies into the slots are 4-byte multiples (Vulkan's VkBufferCopy rule), so
-    // each region starts 16-byte aligned and every per-expert slice size is a whole number of rows.
+    // each region starts 16-byte aligned and every per-expert slice size is a whole number of rows.  With the cache on,
+    // the arena holds only the picks that missed; its size is unchanged, since every pick may miss.
     const auto align16 = [](uint64_t v) { return (v + 15) & ~static_cast<uint64_t>(15); };
     uint64_t gu_gather = 0;
     uint64_t down_gather = 0;
-    for (const ExpertSlot& slot : m.gu_slots) gu_gather = std::max(gu_gather, slot.bytes * m.n_used);
-    for (const ExpertSlot& slot : m.down_slots) down_gather = std::max(down_gather, slot.bytes * m.n_used);
+    for (const Layer& L : m.stack) {
+        gu_gather = std::max(gu_gather, L.gu.expert_bytes() * m.n_used);
+        down_gather = std::max(down_gather, L.down.expert_bytes() * m.n_used);
+    }
     m.staging_gu_off = 0;
     m.staging_down_off = align16(gu_gather);
     const uint64_t arena_bytes = align16(m.staging_down_off + down_gather) + kPad;
-    m.staging = device.create_buffer(arena_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    m.staging = m.dev_buffer(arena_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
     m.stats.arena_bytes = arena_bytes;
     m.stats.staging_allocations += 1;
+
+    // The per-pick scratch every layer and token reuses: the device slot of each pick and whether it must be filled.
+    m.pick_slot.assign(m.n_used, 0);
+    m.pick_miss.assign(m.n_used, 0);
 
     // Every matvec pipeline now, not on the first token that needs it: a pipeline is built once per (type, k) and
     // there is no reason to create one inside a token's graph.

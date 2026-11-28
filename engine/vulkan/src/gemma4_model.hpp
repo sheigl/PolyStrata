@@ -1,9 +1,10 @@
 // gemma4_model.hpp - Gemma 4 (26B-A4B) on the Vulkan port: the weights, the buffers and the one-token forward pass.
 //
 // The model is loaded once from the GGUF and stays on the card, except the routed experts: their 15.1 GB cannot fit
-// in an 8 GB card, so the router's eight picks have their two slices gathered into one persistent host-visible
-// staging arena and copied into eight device slots inside the layer's expert sequence (S5's transfer path; S6 adds a
-// cache so the same expert is not read from the file twice).
+// in an 8 GB card, so the router's eight picks are served from a small per-layer device arena.  S5 gave that path one
+// persistent staging arena and copies recorded inside the layer's expert sequence; S6 reads each layer's expert tensor
+// into host memory once (the slices are pointer offsets, not file reads) and keeps as many experts per layer on the card
+// as the budget allows, so a pick that is already resident costs no gather and no copy at all.
 //
 // The forward pass is the reference's graph, engine/src/poly/gemma4.cpp (layer_head / attn / mlp / moe_shared /
 // layer_tail) and llama.cpp's src/models/gemma4.cpp, in the order .opencode/plan/vk4-gemma4-vulkan.md §3 and §10
@@ -40,8 +41,9 @@ struct Gemma4RouteForce {
 struct Gemma4Params {
     uint32_t ctx = 2048;               // positions the KV caches hold, prompt and generated together
     int device = -1;                   // the device the caller created (Device::create(device)); for S6's budget
-    uint64_t expert_vram_mib = 0;      // S6: 0 = auto; nothing in S4 reads it
-    bool expert_ram = true;            // S6: preload the experts into host memory; nothing in S4 reads it
+    uint64_t expert_vram_mib = 0;      // S6: the device cache's budget in MiB; 0 = work it out from the card
+    bool expert_ram = true;            // S6: preload the experts into host memory (the S5 path when off)
+    double expert_ram_gb = 32.0;       // S6: nothing is preloaded that would take the host copy past this
 
     // Diagnostics, all off when empty (plan §9, VK4-S4-4).  `router_dump` writes one line per layer and position with
     // the router's 128 scaled scores, the eight ids the graph then used (after any force) and their weights;
@@ -74,7 +76,20 @@ public:
                                             // the arena and the two router readbacks (not counted: the transient
                                             // staging Buffer::download still allocates for the logits readback)
         uint64_t arena_bytes = 0;           // the expert staging arena's size
-        uint64_t arena_fills = 0;           // times it was refilled from the file (host memcpy, no submission)
+        uint64_t arena_fills = 0;           // times it was refilled from the host (memcpy, no submission)
+
+        // S6: the host preload of the expert tensors, and the per-layer device arenas with their LRU.
+        uint64_t expert_ram_bytes = 0;      // expert bytes read into host memory at load (0 with --expert-ram off)
+        double expert_ram_seconds = 0.0;    // the part of load_seconds that preloading took
+        uint64_t vram_device_bytes = 0;     // the card's device-local size
+        uint64_t vram_model_bytes = 0;      // what the model had allocated when the cache's budget was computed
+        uint64_t vram_budget_bytes = 0;     // the cache's budget: the two above less the reserve, or --expert-vram-mib
+        uint32_t cache_layers = 0;          // layers with a device cache; the rest use the S5 path
+        std::vector<uint32_t> slots_per_layer;   // the device slots each layer's cache holds (0 = the S5 path)
+        uint64_t cache_hits = 0;            // picks that needed no gather and no copy
+        uint64_t cache_misses = 0;          // picks gathered and copied into a slot
+        uint64_t cache_evictions = 0;       // slots a miss took from a resident expert not in that token's picks
+        uint64_t gathered_bytes = 0;        // expert bytes memcpy'd into the staging arena (misses only)
     };
 
     // Throws std::runtime_error with the reason when the file is not the Gemma 4 variant this port implements.

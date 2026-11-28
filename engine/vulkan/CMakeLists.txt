@@ -46,7 +46,7 @@ foreach(shader ${STRATA_VK_SHADERS})
 endforeach()
 
 add_library(strata_vulkan STATIC src/runtime.cpp src/gguf.cpp src/loop.cpp src/kv_cache.cpp src/tokenizer.cpp
-    src/gemma4_tokenizer.cpp src/sampler.cpp)
+    src/gemma4_tokenizer.cpp src/sampler.cpp src/expert_cache.cpp)
 target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Gemma 4's model module: the weights, the buffers and the one-token graph, over the shaders above.  It is its own
@@ -118,6 +118,12 @@ if(STRATA_VULKAN_BUILD_TESTS)
   add_executable(strata_vulkan_sampler_test tests/sampler_test.cpp)
   target_link_libraries(strata_vulkan_sampler_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_sampler_test COMMAND strata_vulkan_sampler_test)
+
+  # The expert cache's LRU policy (S6): eviction order, the rule that a current pick is never evicted, hit accounting,
+  # a full cache that never evicts, a duplicate pick, and the refusals.  Host-only, so it always runs.
+  add_executable(strata_vulkan_expert_cache_test tests/expert_cache_test.cpp)
+  target_link_libraries(strata_vulkan_expert_cache_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_expert_cache_test COMMAND strata_vulkan_expert_cache_test)
 
   # The optional ffn_down_exps.scale loader against tiny GGUFs the test writes: present, absent (ones), wrong type.
   add_executable(strata_vulkan_optional_scale_test tests/optional_scale_test.cpp)
