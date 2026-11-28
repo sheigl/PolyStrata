@@ -44,7 +44,8 @@ foreach(shader ${STRATA_VK_SHADERS})
   list(APPEND STRATA_VK_SHADER_FILES ${inc} ${hdr})
 endforeach()
 
-add_library(strata_vulkan STATIC src/runtime.cpp src/gguf.cpp src/loop.cpp src/kv_cache.cpp src/tokenizer.cpp)
+add_library(strata_vulkan STATIC src/runtime.cpp src/gguf.cpp src/loop.cpp src/kv_cache.cpp src/tokenizer.cpp
+    src/gemma4_tokenizer.cpp)
 target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # The runner: a prompt in, text out (one token at a time; the graph is the same one the tests check).
@@ -68,6 +69,15 @@ if(STRATA_VULKAN_BUILD_TESTS)
   add_executable(strata_vulkan_loop_test tests/loop_test.cpp)
   target_link_libraries(strata_vulkan_loop_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_loop_test COMMAND strata_vulkan_loop_test)
+
+  # Gemma 4's tokenizer against llama.cpp's ids: the model comes from STRATA_VK_MODEL and the test exits 77 without
+  # it.  --write-golden rewrites tests/golden/tokenizer_ids.txt from llama-tokenize.
+  add_executable(strata_vulkan_gemma4_tokenizer_test tests/gemma4_tokenizer_test.cpp)
+  target_compile_definitions(strata_vulkan_gemma4_tokenizer_test PRIVATE
+      STRATA_VK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(strata_vulkan_gemma4_tokenizer_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_gemma4_tokenizer_test COMMAND strata_vulkan_gemma4_tokenizer_test)
+  set_tests_properties(strata_vulkan_gemma4_tokenizer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   add_executable(strata_vulkan_attention_test tests/attention_test.cpp ${STRATA_VK_SHADER_FILES})
   target_include_directories(strata_vulkan_attention_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)

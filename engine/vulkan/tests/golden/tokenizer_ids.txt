@@ -1,0 +1,55 @@
+# Gemma 4 tokenizer golden ids, written by tests/gemma4_tokenizer_test.cpp --write-golden.
+# Reference: llama-tokenize -m MODEL --stdin --ids --no-escape (BOS and special parsing on).
+# One line per case: <case index>: <token id>...
+# 0: plain ascii: Hello world
+0: 2 9259 1902
+# 1: sentence: The quick brown fox jumps over the lazy dog.
+1: 2 818 3823 8864 37423 38167 1024 506 31770 4799 236761
+# 2: contractions: Don't stop; it's 3.14 - isn't it?
+2: 2 8993 236789 236745 4721 236793 625 236789 236751 236743 236800 236761 236770 236812 753 5889 236789 236745 625 236881
+# 3: digits: 1234 + 5678 = 6912, and 0.5 is a half.
+3: 2 236770 236778 236800 236812 900 236743 236810 236825 236832 236828 578 236743 236825 236819 236770 236778 236764 532 236743 236771 236761 236810 563 496 3746 236761
+# 4: leading and trailing spaces:   leading and trailing spaces  
+4: 2 138 26016 532 45330 9952 138
+# 5: single space:  
+5: 2 236743
+# 6: double space: a  b
+6: 2 236746 138 236763
+# 7: empty: 
+7: 2
+# 8: one newline: \n
+8: 2 107
+# 9: three newlines: \n\n\n
+9: 2 109
+# 10: eight newlines: \n\n\n\n\n\n\n\n
+10: 2 114
+# 11: crlf: a\r\nb\r\n
+11: 2 236746 251 107 236763 251 107
+# 12: mixed unicode: \xC3\x9Cn\xC3\xAFcode: caf\xC3\xA9, na\xC3\xAFve, \xCE\x95\xCE\xBB\xCE\xBB\xCE\xB7\xCE\xBD\xCE\xB9\xCE\xBA\xCE\xAC, \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.
+12: 2 238194 236749 238527 3970 236787 33443 236764 120362 236764 23883 109959 42220 236764 33375 238582 236761
+# 13: emoji: \xF0\x9F\x98\x80 \xF0\x9F\x8E\x89 rocket \xF0\x9F\x9A\x80
+13: 2 242398 204906 35305 236743 242015
+# 14: special token: x <|channel> y
+14: 2 236781 236743 100 570
+# 15: special token alone: <|channel>
+15: 2 100
+# 16: two special tokens: <turn|><|tool_response>
+16: 2 106 50
+# 17: code: def main():\n    print('hi')\n
+17: 2 2063 1689 6141 107 140 1995 1033 2202 1606 107
+# 18: tabs: a\tb\t\tc
+18: 2 236746 255968 236763 255969 236755
+# 19: space before newline: a \n b
+19: 2 236746 236743 107 518
+# 20: unicode without spaces: \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xAD\xE3\x82\xB9\xE3\x83\x88\xE3\x81\xA7\xE3\x81\x99
+20: 2 94951 236945 95830 3652
+# 21: punctuation runs: !!! ??? ... --- === ***
+21: 2 11145 81001 3729 9190 4600 27435
+# 22: multi-line prose: Line one\nLine two\n\nLine four
+22: 2 4539 886 107 4539 1156 108 4539 2390
+# 23: special then newline: <|channel>\nHello\n
+23: 2 100 107 9259 107
+# 24: long newline run: \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n
+24: 2 137 115
+# 25: long line: The quick brown fox jumps over the lazy dog while 1234 numbers and punctuation, stay put. The quick brown fox jumps over the lazy dog while 1234 numbers and punctuation, stay put. The quick brown fox jumps over the lazy dog while 1234 numbers and punctuation, stay put. The quick brown fox jumps over the lazy dog while 1234 numbers and punctuation, stay put. The quick brown fox jumps over the lazy dog while 1234 numbers and punctuation, stay put. The quick brown fox jumps over the lazy dog while 1234 numbers and punctuation, stay put. 
+25: 2 818 3823 8864 37423 38167 1024 506 31770 4799 1651 236743 236770 236778 236800 236812 4945 532 88078 236764 4196 2247 236761 669 3823 8864 37423 38167 1024 506 31770 4799 1651 236743 236770 236778 236800 236812 4945 532 88078 236764 4196 2247 236761 669 3823 8864 37423 38167 1024 506 31770 4799 1651 236743 236770 236778 236800 236812 4945 532 88078 236764 4196 2247 236761 669 3823 8864 37423 38167 1024 506 31770 4799 1651 236743 236770 236778 236800 236812 4945 532 88078 236764 4196 2247 236761 669 3823 8864 37423 38167 1024 506 31770 4799 1651 236743 236770 236778 236800 236812 4945 532 88078 236764 4196 2247 236761 669 3823 8864 37423 38167 1024 506 31770 4799 1651 236743 236770 236778 236800 236812 4945 532 88078 236764 4196 2247 236761 236743
