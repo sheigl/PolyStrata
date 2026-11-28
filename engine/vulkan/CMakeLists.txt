@@ -29,7 +29,7 @@ message(STATUS "strata-vulkan: Vulkan ${Vulkan_VERSION}, glslc ${GLSLC}")
 # The .inc is compiled at build time; the .h that includes it is written here, at configure time.
 set(STRATA_VK_SHADERS rms_norm matvec_f32 matvec_bf16 matvec_q8_0 matvec_q5_0 matvec_q4_k matvec_q6_k matvec_nvfp4 attention_rel router_topk
     qkv_prep embed_row embed_q4k silu_mul add mix conv_add situ_mul moe_sum cat_norm gate softcap
-    geglu_mul router_softmax_topk embed_q6k)
+    geglu_mul router_softmax_topk embed_q6k qk_rope attn_gemma4)
 set(STRATA_VK_SHADER_FILES "")
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 foreach(shader ${STRATA_VK_SHADERS})
@@ -93,6 +93,15 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_gemma4_kernels_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_gemma4_kernels_test COMMAND strata_vulkan_gemma4_kernels_test)
   set_tests_properties(strata_vulkan_gemma4_kernels_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # Gemma 4's RoPE/norm and attention kernels against CPU references on the card: both layer shapes, the NEOX
+  # pairing, the proportional-RoPE factor tensor, the full layers' V from the raw key projection, the ring's
+  # writes, GQA per 2 and 8, and successive tokens reading what earlier tokens wrote.
+  add_executable(strata_vulkan_gemma4_attention_test tests/gemma4_attention_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_attention_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_attention_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_gemma4_attention_test COMMAND strata_vulkan_gemma4_attention_test)
+  set_tests_properties(strata_vulkan_gemma4_attention_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   # Needs a model file, so it is run by hand: --model MODEL.gguf [--tensor NAME] [--device N]
   add_executable(strata_vulkan_real_test tests/gguf_real_test.cpp ${STRATA_VK_SHADER_FILES})

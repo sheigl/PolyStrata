@@ -1,0 +1,129 @@
+// attn_gemma4.comp - one query head of a Gemma 4 layer's attention over its cached keys and values.
+//
+// The score of a key is the reference's attend() score, which Gemma4::attn() calls with a scale of 1.0
+// (engine/src/poly/gemma4.cpp:677-737): a head's norms set its scores' size, so there is no 1/sqrt(head_dim), no
+// attention softcap, no sink and no output gate.  The softmax over the allowed keys weights their values.
+//
+//     keys: window > 0  j in [max(0, pos - window + 1) .. pos], cache row j % window   (a sliding-window layer)
+//           window == 0 j in [0 .. pos], cache row j                                  (a full layer)
+//     kv head = gl_WorkGroupID.x / per;   per = n_head / n_kv (8 or 2 here)
+//     out[h*dim + d] = sum_j softmax_j(dot(q_h, k_j)) * v_j[d]        (the keys' rows, in that order)
+//
+// The row set is the reference's attn_rows() (engine/src/poly/kernels.cu:1504-1517), which ends at the token's own
+// position: attention is causal by construction.
+//
+// One workgroup per query head, 256 threads.  The head's q goes to shared, each thread scores a strided subset of
+// the allowed keys with the dot over all `dim` values, a shared reduction takes the maximum and the sum of the
+// exponentials, and each thread then accumulates a strided subset of the `dim` values over the keys.
+//
+// The scores live in shared memory sized by specialization constant 0: the window of a sliding-window layer or the
+// context of a full one (2,048 scores and a 512-value q are 10 KiB of the 64 KiB available).  `dim` is at most 512,
+// the wider of Gemma 4's two head widths.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint CAP = 2048u;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer KCACHE { float k_cache[]; };
+layout(binding = 2) readonly buffer VCACHE { float v_cache[]; };
+layout(binding = 3) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n_kv;
+    uint dim;
+    uint pos;
+    uint window;   // 0: a full layer's cache, rows by position
+    uint k_base;   // the layer's slot's floats in KCACHE
+    uint v_base;   // and in VCACHE
+    uint per;      // query heads on one key head (n_head / n_kv)
+} pc;
+
+shared float qs[512];
+shared float scores[CAP];
+shared float part[256];
+
+// The maximum over the workgroup, broadcast to every thread, with a true -infinity as the neutral value so an idle
+// thread takes no part in it.  The leading barrier lets the previous reduction's read of part[0] finish.
+float block_max(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] = max(part[gl_LocalInvocationID.x], part[gl_LocalInvocationID.x + stride]);
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+// The sum over the workgroup, broadcast to every thread.
+float block_sum(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] += part[gl_LocalInvocationID.x + stride];
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint kv = h / pc.per;
+    const uint lo = pc.window > 0u && pc.pos + 1u > pc.window ? pc.pos + 1u - pc.window : 0u;
+    const uint nk = pc.pos - lo + 1u;
+    if (nk > CAP) {
+        return;
+    }
+
+    for (uint c = lid; c < pc.dim; c += 256u) {
+        qs[c] = q[h * pc.dim + c];
+    }
+    barrier();
+
+    for (uint i = lid; i < nk; i += 256u) {   // a strided subset of the keys, each thread the whole dot
+        const uint j = lo + i;
+        const uint row = pc.window > 0u ? j % pc.window : j;
+        const uint base = pc.k_base + (row * pc.n_kv + kv) * pc.dim;
+        float dot = 0.0;
+        for (uint c = 0u; c < pc.dim; ++c) {
+            dot += qs[c] * k_cache[base + c];
+        }
+        scores[i] = dot;   // no scale: the norms set the scores' size
+    }
+    barrier();
+
+    float mx = -uintBitsToFloat(0x7F800000u);
+    for (uint i = lid; i < nk; i += 256u) {
+        mx = max(mx, scores[i]);
+    }
+    mx = block_max(mx);
+
+    float sum = 0.0;
+    for (uint i = lid; i < nk; i += 256u) {
+        const float e = exp(scores[i] - mx);
+        scores[i] = e;
+        sum += e;
+    }
+    const float inv = 1.0 / block_sum(sum);
+    for (uint i = lid; i < nk; i += 256u) {
+        scores[i] *= inv;
+    }
+    barrier();
+
+    for (uint d = lid; d < pc.dim; d += 256u) {   // a strided subset of the values, over every key
+        float acc = 0.0;
+        for (uint i = 0u; i < nk; ++i) {
+            const uint row = pc.window > 0u ? (lo + i) % pc.window : lo + i;
+            acc += scores[i] * v_cache[pc.v_base + (row * pc.n_kv + kv) * pc.dim + d];
+        }
+        result[h * pc.dim + d] = acc;
+    }
+}
