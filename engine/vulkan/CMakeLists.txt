@@ -131,6 +131,15 @@ if(STRATA_VULKAN_BUILD_TESTS)
   add_test(NAME strata_vulkan_scale_test COMMAND strata_vulkan_scale_test)
   set_tests_properties(strata_vulkan_scale_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+  # Device::sequence_copy (S5's transfer path): host->device, device->device through a chain of three copies,
+  # device->host, a copy followed immediately by a dispatch that reads it, and the refusals, with sentinel bytes past
+  # every destination.
+  add_executable(strata_vulkan_gemma4_transfer_test tests/gemma4_transfer_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_transfer_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_transfer_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_gemma4_transfer_test COMMAND strata_vulkan_gemma4_transfer_test)
+  set_tests_properties(strata_vulkan_gemma4_transfer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
   # Gemma 4's greedy text against llama.cpp's, byte for byte: tools/golden_check.py runs the runner with --dump-text
   # and diffs tests/golden/<case>.txt.  It needs the model (STRATA_VK_MODEL) and llama.cpp is only needed to
   # regenerate the golden files, so without the model it exits 77 and the test is skipped.

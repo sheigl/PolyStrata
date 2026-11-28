@@ -1,8 +1,9 @@
 // gemma4_model.hpp - Gemma 4 (26B-A4B) on the Vulkan port: the weights, the buffers and the one-token forward pass.
 //
 // The model is loaded once from the GGUF and stays on the card, except the routed experts: their 15.1 GB cannot fit
-// in an 8 GB card, so an expert's two slices are read from the file when the router picks it and uploaded to one of
-// eight slots (that is the S4 behaviour; S5 replaces the per-slice upload with a staging arena and S6 adds a cache).
+// in an 8 GB card, so the router's eight picks have their two slices gathered into one persistent host-visible
+// staging arena and copied into eight device slots inside the layer's expert sequence (S5's transfer path; S6 adds a
+// cache so the same expert is not read from the file twice).
 //
 // The forward pass is the reference's graph, engine/src/poly/gemma4.cpp (layer_head / attn / mlp / moe_shared /
 // layer_tail) and llama.cpp's src/models/gemma4.cpp, in the order .opencode/plan/vk4-gemma4-vulkan.md §3 and §10
@@ -59,12 +60,21 @@ std::vector<float> load_optional_scale(const gguf::File& file, const std::string
 
 class Gemma4Model {
 public:
-    // The counters S5/S6 extend: what loading cost, and how much has been sent to the card since.
+    // What loading and running cost, and how much has been sent to the card since (S5 counts the transfer path so a
+    // before/after comparison is measured rather than asserted; S6 extends the list again).
     struct Stats {
         double load_seconds = 0.0;
-        uint64_t uploads = 0;
+        uint64_t uploads = 0;        // Buffer::upload calls: each allocates a staging buffer and submits its own copy
         uint64_t upload_bytes = 0;
-        uint64_t sequences = 0;   // submissions of a layer's, the experts' or the head's graph
+        uint64_t load_uploads = 0;   // the ones that belong to loading; the run's share is uploads - load_uploads
+        uint64_t sequences = 0;      // Device::sequence_end calls: one queue submission each
+        uint64_t copies = 0;         // Device::sequence_copy calls, recorded inside those submissions
+        uint64_t copy_bytes = 0;
+        uint64_t staging_allocations = 0;   // host-visible buffers the model created for transfers: one per upload,
+                                            // the arena and the two router readbacks (not counted: the transient
+                                            // staging Buffer::download still allocates for the logits readback)
+        uint64_t arena_bytes = 0;           // the expert staging arena's size
+        uint64_t arena_fills = 0;           // times it was refilled from the file (host memcpy, no submission)
     };
 
     // Throws std::runtime_error with the reason when the file is not the Gemma 4 variant this port implements.

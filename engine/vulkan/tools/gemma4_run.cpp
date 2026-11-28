@@ -339,16 +339,39 @@ int main(int argc, char** argv) {
             write_file(dump_ids, line);
         }
         if (stats) {
-            const double load = model.stats().load_seconds;
+            const Gemma4Model::Stats& s = model.stats();
+            const double load = s.load_seconds;
             const double prefill = std::chrono::duration<double>(after_prompt - started).count();
             std::fprintf(stderr,
                          "stats: load %.1f s; prompt %zu tokens in %.2f s (%.2f tokens/s); decode %u forwards in "
-                         "%.2f s (%.2f tokens/s, %.0f ms/token); %zu tokens generated; %llu sequences in all\n",
+                         "%.2f s (%.2f tokens/s, %.0f ms/token); %zu tokens generated\n",
                          load, prompt_ids.size(), prefill,
                          static_cast<double>(prompt_ids.size()) / (prefill > 0 ? prefill : 1.0), forwarded,
                          decode_seconds, decode_seconds > 0 ? forwarded / decode_seconds : 0.0,
-                         forwarded > 0 ? 1000.0 * decode_seconds / forwarded : 0.0, generated.size(),
-                         static_cast<unsigned long long>(model.stats().sequences));
+                         forwarded > 0 ? 1000.0 * decode_seconds / forwarded : 0.0, generated.size());
+            // The transfer path (S5): submissions are sequence_end calls plus Buffer::upload calls, each of which is one
+            // vkQueueSubmit; `run_uploads` is that total less the load's, i.e. what the token path did.  Copies and
+            // arena fills are recorded inside a submission, so they cost no submission of their own.  The per-generated
+            // token logits readback still downloads through its own staging buffer and submit (§6 keeps it), and that
+            // one submission is not part of this count in either build.
+            const unsigned long long run_uploads = s.uploads - s.load_uploads;
+            const double positions = static_cast<double>(pos > 0 ? pos : 1);
+            std::fprintf(stderr,
+                         "stats: %llu submissions (%llu sequences + %llu uploads; %llu at load, %llu in the run), "
+                         "%llu copies of %.1f MB in all, %llu staging buffers, %llu arena fills of %.1f MB\n",
+                         static_cast<unsigned long long>(s.sequences) + run_uploads,
+                         static_cast<unsigned long long>(s.sequences), run_uploads,
+                         static_cast<unsigned long long>(s.load_uploads), run_uploads,
+                         static_cast<unsigned long long>(s.copies),
+                         static_cast<double>(s.copy_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(s.staging_allocations),
+                         static_cast<unsigned long long>(s.arena_fills),
+                         static_cast<double>(s.arena_bytes) / (1024.0 * 1024.0));
+            std::fprintf(stderr,
+                         "stats: per position (prompt + generated): %.2f submissions, %.2f copies, %.2f sequences\n",
+                         static_cast<double>(static_cast<unsigned long long>(s.sequences) + run_uploads) / positions,
+                         static_cast<double>(s.copies) / positions,
+                         static_cast<double>(s.sequences) / positions);
         }
         std::fprintf(stderr, "\n%zu tokens generated\n", generated.size());
     } catch (const std::exception& error) {

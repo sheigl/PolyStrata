@@ -131,6 +131,17 @@ public:
     void sequence_begin();
     void sequence_dispatch(const Kernel& kernel, const std::vector<const Buffer*>& buffers, const void* push,
                            uint32_t push_bytes, uint32_t groups_x, uint32_t groups_y = 1, uint32_t groups_z = 1);
+    // One buffer-to-buffer copy recorded inside an open sequence (throws when none is open, as sequence_dispatch
+    // does), followed by the same full barrier the dispatches use.  That barrier's source mask covers a transfer's
+    // write and its destination mask covers a later copy's read and a later dispatch's read, so a copy is ordered
+    // against the copies and dispatches after it in the sequence: a later copy may use an earlier copy's destination
+    // as its source, and a dispatch may read what a copy just wrote.  Works for host-visible -> device-local,
+    // device-local -> host-visible and device-local -> device-local, and allocates and submits nothing: the caller
+    // fills the source (a host-visible staging buffer's mapping) before sequence_begin, and the whole sequence is one
+    // submission at sequence_end.  Offsets and the length are in bytes and, as Vulkan requires of VkBufferCopy, must
+    // each be a multiple of 4.
+    void sequence_copy(const Buffer& src, VkDeviceSize src_offset, const Buffer& dst, VkDeviceSize dst_offset,
+                       VkDeviceSize bytes);
     void sequence_end();
 
 private:

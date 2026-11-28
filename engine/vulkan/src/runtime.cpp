@@ -695,6 +695,29 @@ void Device::sequence_dispatch(const Kernel& kernel, const std::vector<const Buf
     full_barrier(command_buffer_);
 }
 
+void Device::sequence_copy(const Buffer& src, VkDeviceSize src_offset, const Buffer& dst, VkDeviceSize dst_offset,
+                           VkDeviceSize bytes) {
+    if (!sequence_open_) {
+        throw std::runtime_error("vk::Device::sequence_copy: no sequence is open");
+    }
+    if (bytes == 0) {
+        return;
+    }
+    if (src_offset + bytes > src.size() || dst_offset + bytes > dst.size()) {
+        throw std::runtime_error("vk::Device::sequence_copy: a copy past the end of its buffer");
+    }
+    // VkBufferCopy's own rule: these three are byte counts and each must be a multiple of 4.
+    if (src_offset % 4 != 0 || dst_offset % 4 != 0 || bytes % 4 != 0) {
+        throw std::runtime_error("vk::Device::sequence_copy: offsets and length must be multiples of 4");
+    }
+    VkBufferCopy copy{};
+    copy.srcOffset = src_offset;
+    copy.dstOffset = dst_offset;
+    copy.size = bytes;
+    vkCmdCopyBuffer(command_buffer_, src.handle(), dst.handle(), 1, &copy);
+    full_barrier(command_buffer_);   // a transfer's write -> a later copy's read and a later dispatch's read
+}
+
 void Device::sequence_end() {
     if (!sequence_open_) {
         throw std::runtime_error("vk::Device::sequence_end: no sequence is open");

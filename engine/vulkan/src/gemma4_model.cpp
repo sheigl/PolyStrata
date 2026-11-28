@@ -3,8 +3,10 @@
 // The graph is .opencode/plan/vk4-gemma4-vulkan.md §3, in the buffer list and per-token order of §10.  A layer is
 // two sequences, as the Inkling runner's visits are: the attention, the three FFN input norms, the router and the
 // dense MLP; then a host readback of the router's ids and weights; then the picked experts' slices and the tail.
-// Reading the router back is what ends the first sequence (the expert matvecs address slices the ids choose), and it
-// is the one host round trip a layer has besides the slices themselves.
+// Reading the router back is what ends the first sequence (the expert matvecs address slices the ids choose); the
+// buffers are host-visible, so that readback is a memcpy and not a queue submission.  The experts' slices go through
+// one persistent host-visible staging arena and are copied into their slots inside the second sequence, so a token's
+// transfers cost no allocation and no submission of their own (S5).
 #include "gemma4_model.hpp"
 
 #include <algorithm>
@@ -210,7 +212,6 @@ struct ExpertSlot {
     uint64_t row_bytes = 0;
     size_t bytes = 0;          // one expert's bytes
     Buffer device;
-    std::vector<uint8_t> host;   // the host copy an upload comes from, reused every layer
 };
 
 }  // namespace
@@ -253,6 +254,14 @@ struct Gemma4Model::Impl {
     // numbering shifted by the slot.
     std::vector<ExpertSlot> gu_slots, down_slots;
 
+    // The one persistent host-visible staging arena the expert slices are gathered into: room for the largest layer's
+    // gathered gate/up tensor at `staging_gu_off` and its gathered down tensor at `staging_down_off`, both 16-byte
+    // aligned.  It is allocated once at load and refilled with memcpy through its mapping; the copies into the slots
+    // are recorded inside the expert sequence (S5, plan §6).
+    Buffer staging;
+    uint64_t staging_gu_off = 0;
+    uint64_t staging_down_off = 0;
+
     // Kernels: one each, plus one matvec pipeline per (type, k).
     Kernel kn_rms, kn_add, kn_scale, kn_embed, kn_rope, kn_attn_swa, kn_attn_full, kn_route, kn_geglu, kn_sum,
         kn_softcap;
@@ -290,7 +299,8 @@ struct Gemma4Model::Impl {
     void scale_stream(const Buffer& x, float s);
     void layer_attention(Layer& L, uint32_t pos);
     void layer_ffn_head(Layer& L);
-    void upload_experts(const Layer& L, const std::vector<int32_t>& picked);
+    void stage_experts(const Layer& L, const std::vector<int32_t>& picked);
+    void copy_experts(const Layer& L);
     void layer_tail(Layer& L);
 };
 
@@ -339,6 +349,7 @@ Buffer Gemma4Model::Impl::upload_bytes(const void* data, size_t bytes) {
     buffer.upload(data, bytes);
     stats.uploads += 1;
     stats.upload_bytes += bytes;
+    stats.staging_allocations += 1;   // Buffer::upload's own host-visible staging buffer, freed again at once
     return buffer;
 }
 
@@ -498,23 +509,40 @@ void Gemma4Model::Impl::layer_ffn_head(Layer& L) {
     rms(mlp, L.post_ffw_norm_1, mlpn);
 }
 
-// The picked experts' slices go to their slots: one upload for gate/up, one for down, which is what S5 replaces with a
-// staging arena and in-sequence copies.
-void Gemma4Model::Impl::upload_experts(const Layer& L, const std::vector<int32_t>& picked) {
+// The picked experts' slices, gathered into the persistent staging arena: one host memcpy of each expert's rows into
+// the arena's gate/up region and one into its down region.  Nothing is allocated and nothing is submitted here; the
+// copies into the slots are recorded by copy_experts inside the expert sequence.
+//
+// The invariant that makes one arena safe: it is refilled only after the sequence that copied it has ended AND
+// waited (`sequence_end`'s fence), and the refill happens before the next sequence begins, so the device is never
+// still reading the previous contents while the host overwrites them.  The buffer is HOST_COHERENT, so the writes
+// need no flush; a host write is available to the device at the vkQueueSubmit that follows.
+void Gemma4Model::Impl::stage_experts(const Layer& L, const std::vector<int32_t>& picked) {
     ExpertSlot& gu = gu_slots[L.gu_slot];
     ExpertSlot& down = down_slots[L.down_slot];
+    auto* base = static_cast<uint8_t*>(staging.mapped());
     for (uint32_t e = 0; e < n_used; ++e) {
         const uint32_t id = static_cast<uint32_t>(picked[e]);
         if (id >= n_expert) throw std::runtime_error("gemma4: the router picked expert " + std::to_string(id));
         const std::vector<uint8_t> gate_up_rows = L.gu.rows_at(id * L.gu.rows, L.gu.rows);
-        std::memcpy(gu.host.data() + e * gu.bytes, gate_up_rows.data(), gu.bytes);
+        std::memcpy(base + staging_gu_off + e * gu.bytes, gate_up_rows.data(), gu.bytes);
         const std::vector<uint8_t> down_rows = L.down.rows_at(id * L.down.rows, L.down.rows);
-        std::memcpy(down.host.data() + e * down.bytes, down_rows.data(), down.bytes);
+        std::memcpy(base + staging_down_off + e * down.bytes, down_rows.data(), down.bytes);
     }
-    gu.device.upload(gu.host.data(), gu.host.size());
-    down.device.upload(down.host.data(), down.host.size());
-    stats.uploads += 2;
-    stats.upload_bytes += gu.host.size() + down.host.size();
+    stats.arena_fills += 1;
+}
+
+// The arena into the slots: two copies recorded inside the expert sequence, which the copies' full barrier orders
+// before the matvecs that read the slots.
+void Gemma4Model::Impl::copy_experts(const Layer& L) {
+    const ExpertSlot& gu = gu_slots[L.gu_slot];
+    const ExpertSlot& down = down_slots[L.down_slot];
+    const VkDeviceSize gu_bytes = gu.bytes * n_used;
+    const VkDeviceSize down_bytes = down.bytes * n_used;
+    dev->sequence_copy(staging, staging_gu_off, gu.device, 0, gu_bytes);
+    dev->sequence_copy(staging, staging_down_off, down.device, 0, down_bytes);
+    stats.copies += 2;
+    stats.copy_bytes += gu_bytes + down_bytes;
 }
 
 // The experts' matvecs, their weighted sum, and the tail: two norms and an add, then the layer's scale.  §10 step 4.
@@ -816,12 +844,17 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     m.eh = make(static_cast<size_t>(m.n_used) * m.e_ff);
     m.ey = make(static_cast<size_t>(m.n_used) * m.n_embd);
     m.router_logits = make(m.n_expert);
-    m.ids = device.create_buffer(sizeof(int32_t) * m.n_used, any, false);
-    m.wts = make(m.n_used);
+    // The router's readback, host-visible: the host read is then a memcpy of 32 + 32 bytes with no staging buffer and
+    // no submission, where S4 downloaded from device-local memory through a staging buffer and a queue submit twice a
+    // layer.  The kernel writes them through a storage binding; the sequence's trailing barrier plus sequence_end's
+    // fence make those writes visible to the host, and the memory is HOST_COHERENT so nothing needs invalidating.
+    m.ids = device.create_buffer(sizeof(int32_t) * m.n_used, any, true);
+    m.wts = device.create_buffer(sizeof(float) * m.n_used, any, true);
+    m.stats.staging_allocations += 2;
     m.logits_full = make(m.vocab);
     m.capped = make(m.vocab);
 
-    // --- the expert slots: one device buffer per distinct expert layout, one upload each per layer
+    // --- the expert slots: one device buffer per distinct expert layout, filled by two copies per layer (S5)
     const auto slot_for = [&](std::vector<ExpertSlot>& slots, const Mat& weights) -> uint32_t {
         for (uint32_t i = 0; i < slots.size(); ++i) {
             if (slots[i].kind == weights.kind && slots[i].k == weights.k && slots[i].rows == weights.rows) {
@@ -834,7 +867,6 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         slot.rows = weights.rows;
         slot.row_bytes = weights.row_bytes;
         slot.bytes = static_cast<size_t>(weights.rows) * weights.row_bytes;
-        slot.host.assign(slot.bytes * m.n_used, 0);
         slot.device = device.create_buffer(slot.bytes * m.n_used + kPad, any, false);
         slots.push_back(std::move(slot));
         return static_cast<uint32_t>(slots.size() - 1);
@@ -843,6 +875,24 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         L.gu_slot = slot_for(m.gu_slots, L.gu);
         L.down_slot = slot_for(m.down_slots, L.down);
     }
+
+    // --- the one staging arena for the expert uploads
+    //
+    // Two regions, room for the largest layer's two gathered tensors (this file: 8 x 2.230 MB gate/up, 8 x 2.106 MB
+    // down, so about 35 MB).  Only one layer's slices are ever in flight, so a down layout that is smaller than the
+    // largest reuses the same region.  The copies into the slots are 4-byte multiples (Vulkan's VkBufferCopy rule), so
+    // each region starts 16-byte aligned and every per-expert slice size is a whole number of rows.
+    const auto align16 = [](uint64_t v) { return (v + 15) & ~static_cast<uint64_t>(15); };
+    uint64_t gu_gather = 0;
+    uint64_t down_gather = 0;
+    for (const ExpertSlot& slot : m.gu_slots) gu_gather = std::max(gu_gather, slot.bytes * m.n_used);
+    for (const ExpertSlot& slot : m.down_slots) down_gather = std::max(down_gather, slot.bytes * m.n_used);
+    m.staging_gu_off = 0;
+    m.staging_down_off = align16(gu_gather);
+    const uint64_t arena_bytes = align16(m.staging_down_off + down_gather) + kPad;
+    m.staging = device.create_buffer(arena_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    m.stats.arena_bytes = arena_bytes;
+    m.stats.staging_allocations += 1;
 
     // Every matvec pipeline now, not on the first token that needs it: a pipeline is built once per (type, k) and
     // there is no reason to create one inside a token's graph.
@@ -855,6 +905,7 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     }
 
     m.stats.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    m.stats.load_uploads = m.stats.uploads;   // the rest of the count is the run's own transfers
     return Gemma4Model(std::move(model));
 }
 
@@ -897,8 +948,9 @@ void Gemma4Model::Impl::forward(int32_t token, uint32_t pos) {
             dump_router(pos, il, picked, weights, scores);
         }
 
-        upload_experts(L, picked);
+        stage_experts(L, picked);
         dev->sequence_begin();
+        copy_experts(L);   // the arena -> the slots, ordered before the matvecs that read them
         layer_tail(L);
         dev->sequence_end();
         stats.sequences += 1;
