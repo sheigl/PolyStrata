@@ -1,0 +1,127 @@
+// matvec_q4_k.comp - one row of GGUF Q4_K weights against one fp32 vector: y[row] = dot(W[row], x).
+//
+// The weight buffer keeps the file's blocks (144 bytes: d, dmin, 12 scale/min bytes, 128 nibble bytes) and the
+// shader decodes them the way ggml's dequantize_row_q4_K does: value = d*sc*q - dmin*m, so a 32-value sub-block
+// contributes d*sc*sum(q*x) - dmin*m*sum(x).
+//
+// One workgroup handles one row.  It first copies the row's 144-byte blocks into shared memory with coalesced
+// loads, then a thread takes one 32-value sub-block; adjacent lanes take the two nibbles of the same 32 bytes,
+// so the shared reads are contiguous.  A thread that took a whole 256-value super-block straight from global
+// memory made every lane read its own 144-byte block (measured on a Radeon RX 580: 15 GB/s against 68 GB/s for
+// this mapping).  The shared array is sized by specialization constant 0 to the row (blocks*36 words).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 576u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint row0;    // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;  // the first value of the input vector (an expert's slice of a stacked input)
+    uint y_base;  // where this dispatch's rows start in the output
+} pc;
+
+shared float red[64];
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+uint sword(uint wi) {
+    return sh[wi];
+}
+
+float half_at(uint off) {
+    const uint lo = sbyte(off);
+    const uint hi = sbyte(off + 1u);
+    return unpackHalf2x16(lo | (hi << 8)).x;
+}
+
+void scale_min(uint j, uint base, out uint sc, out uint mn) {
+    const uint q0 = sbyte(base + j);
+    const uint q4 = sbyte(base + j + 4u);
+    if (j < 4u) {
+        sc = q0 & 63u;
+        mn = q4 & 63u;
+    } else {
+        sc = (q4 & 0xFu) | ((sbyte(base + j - 4u) >> 6) << 4);
+        mn = (q4 >> 4) | ((q0 >> 6) << 4);
+    }
+}
+
+// Four values from one weight word, one 16-byte activation load.
+void accum(uint bits, uint xbase, bool high, inout float qx, inout float xx) {
+    const vec4 xv = x[xbase >> 2];
+    const uint q0 = high ? ((bits >> 4) & 0xFu) : (bits & 0xFu);
+    const uint q1 = high ? ((bits >> 12) & 0xFu) : ((bits >> 8) & 0xFu);
+    const uint q2 = high ? ((bits >> 20) & 0xFu) : ((bits >> 16) & 0xFu);
+    const uint q3 = high ? ((bits >> 28) & 0xFu) : ((bits >> 24) & 0xFu);
+    qx += float(q0) * xv.x + float(q1) * xv.y + float(q2) * xv.z + float(q3) * xv.w;
+    xx += xv.x + xv.y + xv.z + xv.w;
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const bool live = gl_WorkGroupID.x < pc.rows;
+    const uint blocks = pc.k / 256u;            // Q4_K super-blocks a row
+    const uint subs = pc.k / 32u;               // 32-value sub-blocks a row
+    const uint row_uints = blocks * 36u;        // 144 bytes a block
+    const uint row_off = row * (blocks * 144u);
+
+    if (live) {
+        for (uint i = lid; i < row_uints; i += 64u) {
+            sh[i] = w[(row_off >> 2) + i];
+        }
+    }
+    barrier();
+
+    float sum = 0.0;
+    if (live) {
+        for (uint s = lid; s < subs; s += 64u) {
+            const uint b = s >> 3;              // super-block
+            const uint j = s & 7u;              // sub-block in it
+            const uint off = b * 144u;
+            const float d = half_at(off);
+            const float dmin = half_at(off + 2u);
+            uint sc, mn;
+            scale_min(j, off + 4u, sc, mn);
+            const bool high = (j & 1u) != 0u;
+            const uint qbase = off + 16u + (j >> 1) * 32u;   // 16-byte aligned
+            const uint xbase = pc.x_base + s * 32u;
+            float qx = 0.0;
+            float xx = 0.0;
+            accum(sword((qbase >> 2) + 0u), xbase + 0u, high, qx, xx);
+            accum(sword((qbase >> 2) + 1u), xbase + 4u, high, qx, xx);
+            accum(sword((qbase >> 2) + 2u), xbase + 8u, high, qx, xx);
+            accum(sword((qbase >> 2) + 3u), xbase + 12u, high, qx, xx);
+            accum(sword((qbase >> 2) + 4u), xbase + 16u, high, qx, xx);
+            accum(sword((qbase >> 2) + 5u), xbase + 20u, high, qx, xx);
+            accum(sword((qbase >> 2) + 6u), xbase + 24u, high, qx, xx);
+            accum(sword((qbase >> 2) + 7u), xbase + 28u, high, qx, xx);
+            sum += d * float(sc) * qx - dmin * float(mn) * xx;
+        }
+    }
+
+    red[lid] = sum;
+    barrier();
+    // 64 -> 4 -> 1; seven tree barriers per row would cost more than the sums on a card this small.
+    if (lid < 4u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            t += red[lid * 16u + i];
+        }
+        red[lid] = t;
+    }
+    barrier();
+    if (live && lid == 0u) {
+        y[pc.y_base + gl_WorkGroupID.x] = red[0] + red[1] + red[2] + red[3];
+    }
+}

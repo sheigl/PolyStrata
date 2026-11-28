@@ -1,0 +1,23 @@
+// softcap.comp - the output logits' soft cap: y = cap * tanh(x / cap).
+//
+// The model's final_logit_softcapping is 30 for Inkling 2 Mini; the reference's ink_softcap() applies it to the
+// vocabulary's rows.  One thread a value.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float cap;
+} pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    y[i] = pc.cap * tanh(x[i] / pc.cap);
+}

@@ -1,0 +1,134 @@
+// matvec_nvfp4.comp - rows of GGUF NVFP4 weights against one fp32 vector: y[row] = dot(W[row], x).
+//
+// An NVFP4 block is 36 bytes for 64 values: four UE4M3 scales (one per 16-value sub-block) and 32 bytes of packed
+// E2M1 values.  Within a sub-block, byte j holds value j in its low nibble and value j+8 in its high nibble, and
+// value = E2M1(nibble) * UE4M3(scale) - the arithmetic of ggml's dequantize_row_nvfp4 and kvalues_mxfp4
+// (0, 1, 2, 3, 4, 6, 8, 12 and their negatives).
+//
+// A thread takes one block, and a workgroup takes as many rows as it has threads for: 64/blocks rows.  An Inkling
+// 2 Mini expert row is 1,152 values = 18 blocks, so three rows share a 64-thread workgroup (54 lanes busy) instead
+// of 18 of 64 for one row.  The rows are staged in shared memory with coalesced loads; the shared array is a
+// specialization constant sized to those rows (rpg * row's words).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 486u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint row0;    // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;  // the first value of the input vector (an expert's slice of a stacked input)
+    uint y_base;  // where this dispatch's rows start in the output
+} pc;
+
+shared float red[64];
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+uint sword(uint wi) {
+    return sh[wi];
+}
+
+// UE4M3 (unsigned, 4 exponent bits with bias 7, 3 mantissa bits), halved as ggml does so the E2M1 table is integral.
+float ue4m3(uint x) {
+    if (x == 0u || x == 0x7Fu) {
+        return 0.0;
+    }
+    const int e = int((x >> 3) & 0xFu);
+    const int m = int(x & 7u);
+    const float raw = e == 0 ? float(m) * exp2(-9.0) : (1.0 + float(m) / 8.0) * exp2(float(e - 7));
+    return raw * 0.5;
+}
+
+int e2m1(uint q) {
+    const uint p = q & 7u;
+    const int mag = p == 5u ? 6 : (p == 6u ? 8 : (p == 7u ? 12 : int(p)));
+    return (q & 8u) != 0u ? -mag : mag;
+}
+
+// Four weight bytes: the low nibbles are values 0..3 (or 4..7) of the sub-block and the high nibbles are 8..11
+// (or 12..15), so two 16-byte activation loads cover them.
+void accum(uint bits, uint xlo, uint xhi, inout float qx) {
+    const vec4 lo = x[xlo >> 2];
+    const vec4 hi = x[xhi >> 2];
+    qx += float(e2m1(bits & 0xFu)) * lo.x + float(e2m1((bits >> 8) & 0xFu)) * lo.y +
+          float(e2m1((bits >> 16) & 0xFu)) * lo.z + float(e2m1((bits >> 24) & 0xFu)) * lo.w;
+    qx += float(e2m1((bits >> 4) & 0xFu)) * hi.x + float(e2m1((bits >> 12) & 0xFu)) * hi.y +
+          float(e2m1((bits >> 20) & 0xFu)) * hi.z + float(e2m1((bits >> 28) & 0xFu)) * hi.w;
+}
+
+float block_dot(uint off, uint xb) {
+    float sum = 0.0;
+    for (uint s = 0u; s < 4u; ++s) {
+        const float sc = ue4m3(sbyte(off + s));
+        const uint q = (off + 4u + s * 8u) >> 2;
+        const uint base = xb + s * 16u;
+        float qx = 0.0;
+        accum(sword(q + 0u), base + 0u, base + 8u, qx);
+        accum(sword(q + 1u), base + 4u, base + 12u, qx);
+        sum += sc * qx;
+    }
+    return sum;
+}
+
+void main() {
+    const uint blocks = pc.k / 64u;
+    const uint row_uints = blocks * 9u;                 // 36 bytes a block
+    const uint rpg = blocks <= 64u ? 64u / blocks : 1u; // rows this workgroup holds
+    const uint first = gl_WorkGroupID.x * rpg;          // this workgroup's first row, local to the dispatch
+    const uint base_row = pc.row0 + first;
+    const uint lid = gl_LocalInvocationID.x;
+
+    for (uint i = lid; i < rpg * row_uints; i += 64u) {
+        sh[i] = first + i / row_uints < pc.rows ? w[base_row * row_uints + i] : 0u;
+    }
+    barrier();
+
+    float sum = 0.0;
+    if (blocks <= 64u) {
+        if (lid < rpg * blocks) {
+            const uint r = lid / blocks;
+            const uint b = lid % blocks;
+            if (first + r < pc.rows) {
+                sum = block_dot(r * (blocks * 36u) + b * 36u, pc.x_base + b * 64u);
+            }
+        }
+    } else {
+        // A longer row than the workgroup has lanes: one row, a thread per 64 blocks at a turn.
+        for (uint b = lid; b < blocks; b += 64u) {
+            sum += block_dot(b * 36u, pc.x_base + b * 64u);
+        }
+    }
+
+    red[lid] = sum;
+    barrier();
+    if (blocks <= 64u) {
+        // One thread sums a row's blocks (18 for an Inkling expert row); a tree over a non-power-of-two lane
+        // count would need padding and more barriers.
+        if (lid < rpg * blocks && lid % blocks == 0u) {
+            const uint r = lid / blocks;
+            float t = 0.0;
+            for (uint i = 0u; i < blocks; ++i) {
+                t += red[lid + i];
+            }
+            if (first + r < pc.rows) {
+                y[pc.y_base + first + r] = t;
+            }
+        }
+    } else if (lid == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 64u; ++i) {
+            t += red[i];
+        }
+        y[pc.y_base + first] = t;
+    }
+}

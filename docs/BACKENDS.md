@@ -254,6 +254,14 @@ text after a picture goes on as many positions later as the picture has lines or
 Gemma 4 counts a picture's rows like text, lets them see each other in its window layers and keeps its full
 layers causal, so it takes a picture in a call of its own (`whole()`). Both are what llama.cpp does.
 
+### Vulkan (foundation, no model yet)
+
+A Vulkan port of the engine lives in `engine/vulkan/`, a project of its own like the SYCL and Metal ones. It has
+the compute runtime, a GGUF reader, the first decode kernels, the expert router, the relative-attention core and
+the 24-as-48 visit plan, checked against synthetic blocks and against real tensors from Inkling 2 Mini. It does not
+run a model yet, and setup, the server and the Terminal do not know it. [VULKAN.md](VULKAN.md) has what works, the
+measured numbers on a Radeon RX 580, the limits of this milestone and the next steps.
+
 ## How a model is recognized
 
 A GGUF names its architecture in `general.architecture`. `Engine::open()` reads it and makes the class for it; a

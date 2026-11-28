@@ -1,0 +1,60 @@
+// matvec_bf16.comp - one row of dense BF16 weights against one fp32 vector: y[row] = dot(W[row], x).
+//
+// An Inkling layer's sink projection (`attn_sink_proj`, 24 rows of 2,304) and a full layer's convolution taps
+// (`attn_k_conv_proj`, `attn_v_conv_proj`) are BF16.  A BF16 value is an fp32 without its low 16 mantissa bits, so
+// a row decodes by shifting each half into the high half of a word.  One workgroup per row, as in matvec_f32.
+//
+// k must be a multiple of 8: a workgroup reads the row in uvec4 steps (8 BF16 values each).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer W { uvec4 w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint row0;    // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;  // the first value of the input vector (an expert's slice of a stacked input)
+    uint y_base;  // where this dispatch's rows start in the output
+} pc;
+
+shared float red[64];
+
+float bf16(uint bits) {
+    return uintBitsToFloat(bits << 16);
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint k8 = pc.k / 8u;
+
+    float sum = 0.0;
+    if (gl_WorkGroupID.x < pc.rows) {
+        const uint base = row * k8;
+        const uint xo = pc.x_base >> 2;
+        for (uint i = lid; i < k8; i += 64u) {
+            const uvec4 v = w[base + i];
+            sum += dot(vec4(bf16(v.x & 0xffffu), bf16(v.x >> 16), bf16(v.y & 0xffffu), bf16(v.y >> 16)), x[xo + 2u * i]);
+            sum += dot(vec4(bf16(v.z & 0xffffu), bf16(v.z >> 16), bf16(v.w & 0xffffu), bf16(v.w >> 16)),
+                       x[xo + 2u * i + 1u]);
+        }
+    }
+
+    red[lid] = sum;
+    barrier();
+    if (lid < 4u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            t += red[lid * 16u + i];
+        }
+        red[lid] = t;
+    }
+    barrier();
+    if (gl_WorkGroupID.x < pc.rows && lid == 0u) {
+        y[pc.y_base + gl_WorkGroupID.x] = red[0] + red[1] + red[2] + red[3];
+    }
+}

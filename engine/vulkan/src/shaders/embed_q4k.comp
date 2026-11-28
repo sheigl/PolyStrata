@@ -1,0 +1,69 @@
+// embed_q4k.comp - one row of a Q4_K token-embedding table, decoded to floats.
+//
+// The first stream of a decode is `rms_norm(token_embd[id], token_embd_norm)`, so the id's row has to become
+// floats.  A Q4_K super-block is 144 bytes for 256 values (see matvec_q4_k.comp); one workgroup of 64 decodes a
+// whole row, staging it in shared memory first.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 324u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) writeonly buffer O { float out_v[]; };
+
+layout(push_constant) uniform PC {
+    uint id;   // the row
+    uint k;
+} pc;
+
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+float half_at(uint off) {
+    return unpackHalf2x16(sbyte(off) | (sbyte(off + 1u) << 8)).x;
+}
+
+void scale_min(uint j, uint base, out uint sc, out uint mn) {
+    const uint q0 = sbyte(base + j);
+    const uint q4 = sbyte(base + j + 4u);
+    if (j < 4u) {
+        sc = q0 & 63u;
+        mn = q4 & 63u;
+    } else {
+        sc = (q4 & 0xFu) | ((sbyte(base + j - 4u) >> 6) << 4);
+        mn = (q4 >> 4) | ((q0 >> 6) << 4);
+    }
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint blocks = pc.k / 256u;
+    const uint row_off = pc.id * (blocks * 144u);
+    const uint uints = blocks * 36u;
+
+    for (uint i = lid; i < uints; i += 64u) {
+        sh[i] = w[(row_off >> 2) + i];
+    }
+    barrier();
+
+    for (uint s = lid; s < pc.k / 32u; s += 64u) {
+        const uint b = s >> 3;
+        const uint j = s & 7u;
+        const uint off = b * 144u;
+        const float d = half_at(off);
+        const float dmin = half_at(off + 2u);
+        uint sc, mn;
+        scale_min(j, off + 4u, sc, mn);
+        const bool high = (j & 1u) != 0u;
+        const uint qbase = off + 16u + (j >> 1) * 32u;
+        for (uint l = 0u; l < 32u; ++l) {
+            const uint byte = sbyte(qbase + l);
+            const uint q = high ? (byte >> 4) : (byte & 0xFu);
+            out_v[s * 32u + l] = d * float(sc) * float(q) - dmin * float(mn);
+        }
+    }
+}

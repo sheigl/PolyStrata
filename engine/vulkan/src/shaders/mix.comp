@@ -1,0 +1,153 @@
+// mix.comp - the attention-residual mix: a softmax over the block's streams, then their weighted sum.
+//
+// An Inkling layer does not add its attention output to the previous stream.  It keeps one stream per block (the
+// value the stream had when the block's first layer started) and makes each layer's input from a learned query per
+// stream: a normalized dot product between the query and the stream, a softmax over the streams, then their sum
+// weighted by the softmax times the stream's own inverse RMS.  This is the reference's ink_mix()/mix_row(), term
+// for term:
+//
+//     inv_s = 1 / sqrt(mean(state_s^2) + 1e-6)
+//     v_s   = (state_s . query_j) * inv_s / sqrt(n_embd)
+//     p     = softmax_s(v_s)
+//     out_j = sum_s p_s * inv_s * state_s
+//
+// and then, when `flags` bit 0 is set, out[0]'s RMS norm with `norm_w` into `norm_out` (the FFN's input).
+//
+// One workgroup per row.  Bindings 0 to 5 are the streams (n_states of them), 6 the queries (n_query rows), 7 the
+// outputs, 8 the norm's weight and 9 its destination; a binding the dispatch does not use gets a 4-byte buffer.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer S0 { float s0[]; };
+layout(binding = 1) readonly buffer S1 { float s1[]; };
+layout(binding = 2) readonly buffer S2 { float s2[]; };
+layout(binding = 3) readonly buffer S3 { float s3[]; };
+layout(binding = 4) readonly buffer S4 { float s4[]; };
+layout(binding = 5) readonly buffer S5 { float s5[]; };
+layout(binding = 6) readonly buffer Q { float q[]; };
+layout(binding = 7) buffer O { float out_v[]; };
+layout(binding = 8) readonly buffer NW { float nw[]; };
+layout(binding = 9) buffer NO { float no[]; };
+
+layout(push_constant) uniform PC {
+    uint n_states;
+    uint n_query;
+    uint n_embd;
+    uint flags;   // bit 0: out[0] rms-normed with nw into no
+    float eps;
+} pc;
+
+const uint kMaxStates = 6u;
+const uint kMaxQueries = 4u;
+
+shared float part[6u * 5u][64];   // [state * 5 + sum] of each thread's strided values; sum 0 is the squares
+shared float whole[6u * 5u];
+shared float coef[6u * 4u];
+
+float state_at(uint s, uint i) {
+    if (s == 0u) return s0[i];
+    if (s == 1u) return s1[i];
+    if (s == 2u) return s2[i];
+    if (s == 3u) return s3[i];
+    if (s == 4u) return s4[i];
+    return s5[i];
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint base = row * pc.n_embd;
+
+    float sum[6u][5u];
+    for (uint s = 0u; s < 6u; ++s) {
+        for (uint k = 0u; k < 5u; ++k) {
+            sum[s][k] = 0.0;
+        }
+    }
+    for (uint i = lid; i < pc.n_embd; i += 64u) {
+        float qv[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            qv[j] = j < pc.n_query ? q[j * pc.n_embd + i] : 0.0;
+        }
+        for (uint s = 0u; s < 6u; ++s) {
+            if (s < pc.n_states) {
+                const float v = state_at(s, base + i);
+                sum[s][0] += v * v;
+                for (uint j = 0u; j < 4u; ++j) {
+                    sum[s][1u + j] += v * qv[j];
+                }
+            }
+        }
+    }
+    for (uint s = 0u; s < 6u; ++s) {
+        for (uint k = 0u; k < 5u; ++k) {
+            part[s * 5u + k][lid] = sum[s][k];
+        }
+    }
+    barrier();
+
+    if (lid < 6u * 5u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 64u; ++i) {
+            t += part[lid][i];
+        }
+        whole[lid] = t;
+    }
+    barrier();
+
+    if (lid < pc.n_query) {   // the softmax's coefficients, one thread a query
+        const float sc = 1.0 / sqrt(float(pc.n_embd));
+        float v[6u];
+        float inv[6u];
+        float m = -1.0e30;
+        for (uint s = 0u; s < pc.n_states; ++s) {
+            inv[s] = 1.0 / sqrt(whole[s * 5u] / float(pc.n_embd) + 1e-6);
+            v[s] = whole[s * 5u + 1u + lid] * inv[s] * sc;
+            m = max(m, v[s]);
+        }
+        float total = 0.0;
+        for (uint s = 0u; s < pc.n_states; ++s) {
+            v[s] = exp(v[s] - m);
+            total += v[s];
+        }
+        for (uint s = 0u; s < pc.n_states; ++s) {
+            coef[s * 4u + lid] = v[s] / total * inv[s];
+        }
+    }
+    barrier();
+
+    for (uint j = 0u; j < pc.n_query; ++j) {
+        for (uint i = lid; i < pc.n_embd; i += 64u) {
+            float acc = 0.0;
+            for (uint s = 0u; s < 6u; ++s) {
+                if (s < pc.n_states) {
+                    acc += coef[s * 4u + j] * state_at(s, base + i);
+                }
+            }
+            out_v[j * pc.n_embd + i] = acc;
+        }
+    }
+
+    if ((pc.flags & 1u) != 0u) {
+        float ss = 0.0;
+        for (uint i = lid; i < pc.n_embd; i += 64u) {
+            const float v = out_v[base + i];
+            ss += v * v;
+        }
+        part[0][lid] = ss;
+        barrier();
+        if (lid == 0u) {
+            float t = 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                t += part[0][i];
+            }
+            whole[0] = t;
+        }
+        barrier();
+        const float scale = 1.0 / sqrt(whole[0] / float(pc.n_embd) + pc.eps);
+        for (uint i = lid; i < pc.n_embd; i += 64u) {
+            no[base + i] = out_v[base + i] * scale * nw[i];
+        }
+    }
+}

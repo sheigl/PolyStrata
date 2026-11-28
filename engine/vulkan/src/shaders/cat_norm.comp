@@ -1,0 +1,51 @@
+// cat_norm.comp - a loop controller's input: the two rows, each scaled by its own inverse RMS, one after the other.
+//
+// The reference's ink_cat_norm(): out = [cur / rms(cur); msg / rms(msg)], with the RMS's epsilon fixed at 1e-6 (not
+// the model's attention epsilon).  The controller's down matrix then reads the 2 * n values.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer CUR { float cur[]; };
+layout(binding = 1) readonly buffer MSG { float msg[]; };
+layout(binding = 2) writeonly buffer OUT { float out_v[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint msg_base;   // where this controller's message starts in the message buffer (four a layer)
+} pc;
+
+shared float part[256];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    float a = 0.0;
+    float b = 0.0;
+    for (uint i = lid; i < pc.n; i += 256u) {
+        a += cur[i] * cur[i];
+        b += msg[pc.msg_base + i] * msg[pc.msg_base + i];
+    }
+    part[lid] = a;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            part[lid] += part[lid + s];
+        }
+        barrier();
+    }
+    const float ia = 1.0 / sqrt(part[0] / float(pc.n) + 1e-6);
+    barrier();
+    part[lid] = b;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            part[lid] += part[lid + s];
+        }
+        barrier();
+    }
+    const float ib = 1.0 / sqrt(part[0] / float(pc.n) + 1e-6);
+    for (uint i = lid; i < pc.n; i += 256u) {
+        out_v[i] = cur[i] * ia;
+        out_v[pc.n + i] = msg[pc.msg_base + i] * ib;
+    }
+}

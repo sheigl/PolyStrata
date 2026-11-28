@@ -1,0 +1,53 @@
+// router_topk.comp - an Inkling layer's expert pick, as the engine's route_by() does it.
+//
+// logits -> sigmoid; pick = sigmoid + bias; the n_used largest picks (first on a tie) are the experts; their weights
+// are the bare sigmoids, divided by their sum, times the model's expert_weights_scale.  One workgroup of up to 128
+// lanes, the 128 experts in shared memory; lane 0 scans for the picks.  No softmax over all experts.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer L { float logits[]; };
+layout(binding = 1) readonly buffer B { float bias[]; };
+layout(binding = 2) writeonly buffer I { int ids[]; };
+layout(binding = 3) buffer W { float weights[]; };
+
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    float scale;
+    uint has_bias;
+} pc;
+
+shared float probs[128];
+shared float pick[128];
+
+void main() {
+    const uint e = gl_LocalInvocationID.x;
+    if (e < pc.n_expert) {
+        const float p = 1.0 / (1.0 + exp(-logits[e]));
+        probs[e] = p;
+        pick[e] = p + (pc.has_bias != 0u ? bias[e] : 0.0);
+    }
+    barrier();
+
+    if (e == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            uint best = 0u;
+            for (uint j = 1u; j < pc.n_expert; ++j) {
+                if (pick[j] > pick[best]) {
+                    best = j;
+                }
+            }
+            pick[best] = -uintBitsToFloat(0x7F800000u);   // -inf
+            ids[k] = int(best);
+            weights[k] = probs[best];
+            sum += probs[best];
+        }
+        const float denom = sum + 1e-20;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            weights[k] = weights[k] / denom * pc.scale;
+        }
+    }
+}

@@ -1,0 +1,27 @@
+// gate.comp - a loop controller's output: out = cur - tanh(forget) * cur + tanh(gain) * msg.
+//
+// The reference's ink_gate().  `gain` and `forget` are the controller's two up-projections of its rank-64 values;
+// `msg` is the layer's message for this pass of the loop.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer CUR { float cur[]; };
+layout(binding = 1) readonly buffer MSG { float msg[]; };
+layout(binding = 2) readonly buffer GAIN { float gain[]; };
+layout(binding = 3) readonly buffer FORGET { float forget[]; };
+layout(binding = 4) writeonly buffer OUT { float out_v[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint msg_base;   // where this controller's message starts in the message buffer (four a layer)
+} pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    const float c = cur[i];
+    out_v[i] = c - tanh(forget[i]) * c + tanh(gain[i]) * msg[pc.msg_base + i];
+}

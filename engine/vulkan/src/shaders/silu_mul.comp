@@ -1,0 +1,20 @@
+// silu_mul.comp - out = silu(gate) * up, element by element (a SwiGLU expert's output).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer G { float gate[]; };
+layout(binding = 1) readonly buffer U { float up[]; };
+layout(binding = 2) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        const float g = gate[i];
+        result[i] = (g / (1.0 + exp(-g))) * up[i];
+    }
+}

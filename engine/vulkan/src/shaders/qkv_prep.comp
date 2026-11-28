@@ -1,0 +1,178 @@
+// qkv_prep.comp - one token's Q, K, V and relative values between the projections and the attention.
+//
+// This is the reference's ink_qkv() for a single token: Q's heads are clipped, K and V go through their short causal
+// convolution (with the slot's state of the taps-1 inputs before this token, and a full layer's input-dependent
+// taps), K is clipped and V normalized by its RMS, both are stored in the slot's cache row, and the relative
+// values are clipped.  The clip is the reference's: a head times its scale, brought down to an L2 norm of at most
+// `thr`, then times 1 + alpha * log(max(1, (pos + 1) / log_floor)) when alpha > 0.
+//
+//     conv:  out[c] = (x[c] + sum_k x[c, taps-1-k tokens back] * w[c*taps + k]
+//                      + sum_lag x[c, lag tokens back] * dyn[head*taps + lag]) * norm
+//            norm = 1 / sqrt((dyn ? 2 : 1) * taps + 1)
+//     clip:  f = min(thr / (||head * scale|| + 1e-6), 1); f *= 1 + alpha * log(max(1, (pos+1)/log_floor))
+//     rms:   f = 1 / sqrt(||head||^2 / dim + eps)
+//
+// Workgroups: [0, n_head) Q's heads, then K's n_kv, V's n_kv, and the relative values' n_head.  128 threads, one
+// per value of a head (heads of up to 128 values, as the reference requires).  The convolution's state is shifted
+// one row left and takes this token's input, as conv_state_at() does for one token.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) buffer Q { float q[]; };
+layout(binding = 1) buffer R { float r[]; };
+layout(binding = 2) readonly buffer KRAW { float kraw[]; };
+layout(binding = 3) readonly buffer VRAW { float vraw[]; };
+layout(binding = 4) readonly buffer KW { float kw[]; };
+layout(binding = 5) readonly buffer VW { float vw[]; };
+layout(binding = 6) buffer KSTATE { float kstate[]; };
+layout(binding = 7) buffer VSTATE { float vstate[]; };
+layout(binding = 8) readonly buffer QSCALE { float qscale[]; };
+layout(binding = 9) readonly buffer RSCALE { float rscale[]; };
+layout(binding = 10) buffer KEYS { float keys[]; };
+layout(binding = 11) buffer VALS { float vals[]; };
+layout(binding = 12) readonly buffer KDYN { float kdyn[]; };
+layout(binding = 13) readonly buffer VDYN { float vdyn[]; };
+
+layout(push_constant) uniform PC {
+    uint n_head;
+    uint n_kv;
+    uint dim;
+    uint n_rel;
+    uint taps;
+    uint pos;
+    uint ring;        // 0: a full layer's cache, rows by position
+    uint k_base;      // the slot's floats in KEYS
+    uint v_base;      // the slot's floats in VALS
+    uint has_dyn;
+    float eps;
+    float qk_thr;
+    float rel_thr;
+    float alpha;
+    float log_floor;
+    float k_norm;     // 1 / sqrt((has_dyn ? 2 : 1) * taps + 1)
+    float v_norm;
+} pc;
+
+shared float part[128];
+shared float conv_out[128];
+
+// The sum over the workgroup, broadcast to every thread.
+float block_sum(float v) {
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        for (uint s = 64u; s >= 1u; s >>= 1u) {
+            for (uint i = 0u; i < s; ++i) {
+                part[i] += part[i + s];
+            }
+        }
+    }
+    barrier();
+    return part[0];
+}
+
+// The log of the reference's ink_clip(): 1 + alpha * log(max(1, (pos + 1) / floor)).
+float log_scale() {
+    return 1.0 + pc.alpha * log(max(1.0, float(pc.pos + 1u) / pc.log_floor));
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.x;
+
+    if (b < pc.n_head) {   // Q's head: times its scale, clipped to qk_thr, log-scaled
+        const float v = lid < pc.dim ? q[b * pc.dim + lid] : 0.0;
+        const float sc = lid < pc.dim ? qscale[b * pc.dim + lid] : 0.0;
+        const float y = v * sc;
+        const float tot = block_sum(y * y);
+        float f = min(pc.qk_thr / (sqrt(tot) + 1e-6), 1.0);
+        if (pc.alpha > 0.0) {
+            f *= log_scale();
+        }
+        if (lid < pc.dim) {
+            q[b * pc.dim + lid] = y * f;
+        }
+        return;
+    }
+    b -= pc.n_head;
+
+    if (b < 2u * pc.n_kv) {   // K's head, then V's: convolution, then clip (K) or RMS (V), then the cache row
+        const bool is_v = b >= pc.n_kv;
+        const uint h = is_v ? b - pc.n_kv : b;
+        const uint channels = pc.n_kv * pc.dim;
+        const uint c = h * pc.dim + lid;
+
+        if (lid < pc.dim) {
+            // past[k]: this channel's input k tokens back; the slot's state holds the ones before this token
+            float past[8];
+            for (uint k = 0u; k < pc.taps; ++k) {
+                past[k] = k == 0u
+                              ? (is_v ? vraw[c] : kraw[c])
+                              : (is_v ? vstate[(pc.taps - 1u - k) * channels + c]
+                                      : kstate[(pc.taps - 1u - k) * channels + c]);
+            }
+            float acc = 0.0;
+            for (uint j = 0u; j < pc.taps; ++j) {
+                acc += past[pc.taps - 1u - j] * (is_v ? vw[c * pc.taps + j] : kw[c * pc.taps + j]);
+            }
+            if (pc.has_dyn != 0u) {   // a full layer's taps by the input: [head][taps] for this token
+                for (uint lag = 0u; lag < pc.taps; ++lag) {
+                    acc += past[lag] * (is_v ? vdyn[h * pc.taps + lag] : kdyn[h * pc.taps + lag]);
+                }
+            }
+            conv_out[lid] = (past[0] + acc) * (is_v ? pc.v_norm : pc.k_norm);
+            // the state shifts one row left and takes this token's input
+            for (uint k = 0u; k + 2u < pc.taps; ++k) {   // the state has taps-1 rows: 0 .. taps-2
+                if (is_v) {
+                    vstate[k * channels + c] = vstate[(k + 1u) * channels + c];
+                } else {
+                    kstate[k * channels + c] = kstate[(k + 1u) * channels + c];
+                }
+            }
+            if (is_v) {
+                vstate[(pc.taps - 2u) * channels + c] = vraw[c];
+            } else {
+                kstate[(pc.taps - 2u) * channels + c] = kraw[c];
+            }
+        } else {
+            conv_out[lid] = 0.0;
+        }
+        barrier();
+
+        // K: clipped to qk_thr, with no scale and no log term.  V: divided by its RMS.
+        const float v = conv_out[lid];
+        const float tot = block_sum(v * v);
+        float f = 1.0;
+        if (is_v) {
+            f = 1.0 / sqrt(tot / float(pc.dim) + pc.eps);
+        } else {
+            f = min(pc.qk_thr / (sqrt(tot) + 1e-6), 1.0);
+        }
+        if (lid < pc.dim) {
+            const uint row = pc.ring > 0u ? pc.pos % pc.ring : pc.pos;
+            const uint at = (is_v ? pc.v_base : pc.k_base) + (row * pc.n_kv + h) * pc.dim + lid;
+            if (is_v) {
+                vals[at] = v * f;
+            } else {
+                keys[at] = v * f;
+            }
+        }
+        return;
+    }
+    b -= 2u * pc.n_kv;
+
+    {   // the relative values' head: its own scale, its own threshold, the same log term as Q
+        const float v = lid < pc.n_rel ? r[b * pc.n_rel + lid] : 0.0;
+        const float sc = lid < pc.n_rel ? rscale[b * pc.n_rel + lid] : 0.0;
+        const float y = v * sc;
+        const float tot = block_sum(y * y);
+        float f = min(pc.rel_thr / (sqrt(tot) + 1e-6), 1.0);
+        if (pc.alpha > 0.0) {
+            f *= log_scale();
+        }
+        if (lid < pc.n_rel) {
+            r[b * pc.n_rel + lid] = y * f;
+        }
+    }
+}

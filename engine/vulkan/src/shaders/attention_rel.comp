@@ -1,0 +1,109 @@
+// attention_rel.comp - one query head of an Inkling layer's attention over its cached keys and values.
+//
+// The score of a key is the reference's: scale * dot(q, k) + sum(relative[h] * rel_bias[distance]) - sink[h], with
+// scale = 1/sqrt(head_dim).  Keys are the last `window` positions (a window layer, ring rows in the cache) or the
+// whole context (a full layer).  A softmax over the keys weights the values, and the output gate (use_gate)
+// multiplies the result by its sigmoid, as ink_attend() does.  The short convolutions that make K and V, the clips
+// and the sink projection are in qkv_prep.comp; the output projection and the post convolution are separate.
+//
+// One workgroup per query head, 128 threads.  Its subgroups take one key each: a subgroup's lanes cover the head's
+// values, the subgroup adds them, and lane 0 adds the relative term and the sink.  The scores are in shared memory;
+// thread 0 does the softmax, then each thread sums one value dimension.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint SCORES = 64u;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer R { float r[]; };
+layout(binding = 2) readonly buffer S { float sink[]; };
+layout(binding = 3) readonly buffer K { float k[]; };
+layout(binding = 4) readonly buffer V { float v[]; };
+layout(binding = 5) readonly buffer REL { float rel[]; };
+layout(binding = 6) writeonly buffer O { float result[]; };
+layout(binding = 7) readonly buffer GATE { float gate[]; };
+
+layout(push_constant) uniform PC {
+    uint n_kv;
+    uint dim;
+    uint n_rel;
+    uint pos;
+    uint window;
+    uint cap;
+    uint rel_extent;
+    uint k_base;
+    uint v_base;
+    uint per;       // query heads on one key head (n_head / n_kv)
+    uint use_gate;  // multiply the output by sigmoid(gate), as the reference's ink_attend() does
+    float scale;
+} pc;
+
+shared float scores[SCORES];
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint kv = head / pc.per;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint nsg = 128u / gl_SubgroupSize;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lo = pc.window > 0u ? (pc.pos + 1u > pc.window ? pc.pos + 1u - pc.window : 0u) : 0u;
+    const uint nk = pc.pos - lo + 1u;
+    if (nk > SCORES) {
+        return;
+    }
+
+    for (uint j = lo + sg; j <= pc.pos; j += nsg) {
+        const uint row = pc.window > 0u ? j % pc.cap : j;
+        const uint kb = pc.k_base + (row * pc.n_kv + kv) * pc.dim;
+        float dot = 0.0;
+        for (uint c = lane; c < pc.dim; c += gl_SubgroupSize) {
+            dot += q[head * pc.dim + c] * k[kb + c];
+        }
+        dot = subgroupAdd(dot);
+        if (lane == 0u) {
+            const uint dist = pc.pos - j;
+            float rel_term = 0.0;
+            if (dist < pc.rel_extent) {
+                for (uint e = 0u; e < pc.n_rel; ++e) {
+                    rel_term += r[head * pc.n_rel + e] * rel[dist * pc.n_rel + e];
+                }
+            }
+            scores[j - lo] = dot * pc.scale + rel_term - sink[head];
+        }
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float mx = -uintBitsToFloat(0x7F800000u);
+        for (uint i = 0u; i < nk; ++i) {
+            mx = max(mx, scores[i]);
+        }
+        float sum = 0.0;
+        for (uint i = 0u; i < nk; ++i) {
+            const float e = exp(scores[i] - mx);
+            scores[i] = e;
+            sum += e;
+        }
+        const float inv = 1.0 / sum;
+        for (uint i = 0u; i < nk; ++i) {
+            scores[i] *= inv;
+        }
+    }
+    barrier();
+
+    if (lid < pc.dim) {
+        float acc = 0.0;
+        for (uint i = 0u; i < nk; ++i) {
+            const uint row = pc.window > 0u ? (lo + i) % pc.cap : lo + i;
+            acc += scores[i] * v[pc.v_base + (row * pc.n_kv + kv) * pc.dim + lid];
+        }
+        if (pc.use_gate != 0u) {
+            acc *= 1.0 / (1.0 + exp(-gate[head * pc.dim + lid]));   // the attention's output gate
+        }
+        result[head * pc.dim + lid] = acc;
+    }
+}

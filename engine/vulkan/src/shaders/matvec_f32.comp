@@ -1,0 +1,50 @@
+// matvec_f32.comp - one row of dense F32 weights against one fp32 vector: y[row] = dot(W[row], x).
+//
+// The router of an Inkling layer is this shape: F32 [2304, 128], one row for each of the 128 experts.  One
+// workgroup handles a row; each thread sums a strided quarter-vector and the reduction is shared.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer W { vec4 w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint row0;    // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;  // the first value of the input vector (an expert's slice of a stacked input)
+    uint y_base;  // where this dispatch's rows start in the output
+} pc;
+
+shared float red[64];
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint k4 = pc.k / 4u;
+
+    float sum = 0.0;
+    if (gl_WorkGroupID.x < pc.rows) {
+        const uint base = row * k4;
+        const uint xo = pc.x_base >> 2;
+        for (uint i = lid; i < k4; i += 64u) {
+            sum += dot(w[base + i], x[xo + i]);
+        }
+    }
+
+    red[lid] = sum;
+    barrier();
+    if (lid < 4u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            t += red[lid * 16u + i];
+        }
+        red[lid] = t;
+    }
+    barrier();
+    if (gl_WorkGroupID.x < pc.rows && lid == 0u) {
+        y[pc.y_base + gl_WorkGroupID.x] = red[0] + red[1] + red[2] + red[3];
+    }
+}

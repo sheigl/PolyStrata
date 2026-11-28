@@ -1,0 +1,33 @@
+// situ_mul.comp - the expert FFN's activation: SiTU(gate, up) = situ(g) * clamp(up).
+//
+// The reference's situ_rows_kernel: with beta and the linear beta (lb),
+//
+//     h = beta * tanh(g / beta) / (1 + exp(-g)) * (lb > 0 ? lb * tanh(u / lb) : u)
+//
+// One thread a value; `n` is the row's width and a dispatch covers every expert's row at once.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer G { float gate[]; };
+layout(binding = 1) readonly buffer U { float up[]; };
+layout(binding = 2) writeonly buffer H { float h[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float beta;
+    float lb;
+} pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    const float g = gate[i];
+    float u = up[i];
+    if (pc.lb > 0.0) {
+        u = pc.lb * tanh(u / pc.lb);
+    }
+    h[i] = pc.beta * tanh(g / pc.beta) / (1.0 + exp(-g)) * u;
+}

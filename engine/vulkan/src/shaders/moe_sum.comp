@@ -1,0 +1,28 @@
+// moe_sum.comp - the experts' weighted sum: y = sum_e wts[e] * ys[e * n + i].
+//
+// The router's weights already carry the model's scale and normalization (route_by()), so this is a plain weighted
+// sum over the picked experts, the reference's ink_moe_sum().
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer YS { float ys[]; };
+layout(binding = 1) readonly buffer WT { float wts[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint n_used;
+} pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    float acc = 0.0;
+    for (uint e = 0u; e < pc.n_used; ++e) {
+        acc += wts[e] * ys[e * pc.n + i];
+    }
+    y[i] = acc;
+}

@@ -1,0 +1,19 @@
+// add.comp - out = a + b, element by element (a residual sum).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        result[i] = a[i] + b[i];
+    }
+}

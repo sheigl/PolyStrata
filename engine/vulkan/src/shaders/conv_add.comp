@@ -1,0 +1,65 @@
+// conv_add.comp - a layer's post-attention (or post-FFN) short convolution onto its stream.
+//
+// The reference's ink_conv_add(): the convolution of the projection's output through the same causal filter the Q/K/V
+// convolutions use, its state updated, and the result put on the residual stream the way the model's attention-residual
+// control asks for:
+//
+//     y   = conv(x; state, w)              norm = 1 / sqrt(taps + 1)
+//     out = y
+//     state shifts one row left, the last row becomes x
+//     mode 0: acc += y          a layer inside a block adds to the stream
+//     mode 1: keep  = acc       a block's first layer starts a new stream from y and keeps the old one
+//             acc   = y
+//     mode 2: acc   = y         the loop's first pass after the start
+//
+// One thread a channel, so a dispatch is the row's width in threads and no slot is shared.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) buffer ST { float state[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 3) buffer OUT { float y_out[]; };
+layout(binding = 4) buffer ACC { float acc[]; };
+layout(binding = 5) buffer KEEP { float keep[]; };
+
+layout(push_constant) uniform PC {
+    uint channels;
+    uint taps;
+    uint mode;
+    float norm;
+} pc;
+
+void main() {
+    const uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (c >= pc.channels) {
+        return;
+    }
+    // past[k]: this channel's input k tokens back; the state holds the ones before this token, oldest first
+    float past[8];
+    for (uint k = 0u; k < pc.taps; ++k) {
+        past[k] = k == 0u ? x[c] : state[(pc.taps - 1u - k) * pc.channels + c];
+    }
+    float sum = 0.0;
+    for (uint j = 0u; j < pc.taps; ++j) {
+        sum += past[pc.taps - 1u - j] * w[c * pc.taps + j];
+    }
+    const float y = (past[0] + sum) * pc.norm;
+
+    // the state shifts one row left and takes this token's input
+    for (uint k = 0u; k + 2u < pc.taps; ++k) {
+        state[k * pc.channels + c] = state[(k + 1u) * pc.channels + c];
+    }
+    state[(pc.taps - 2u) * pc.channels + c] = x[c];
+
+    y_out[c] = y;
+    if (pc.mode == 0u) {
+        acc[c] = acc[c] + y;
+    } else {
+        if (pc.mode == 1u) {
+            keep[c] = acc[c];
+        }
+        acc[c] = y;
+    }
+}
