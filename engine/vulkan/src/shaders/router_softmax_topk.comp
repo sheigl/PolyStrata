@@ -1,0 +1,91 @@
+// router_softmax_topk.comp - Gemma 4's expert pick, as Gemma4::route() (engine/src/poly/gemma4.cpp) computes it.
+//
+// A literal transcription of the reference in its own operation order, with no algebraic simplification:
+// logits -> z_e = logits[e] * scale; mx = the maximum z_e; probs[e] = exp(z_e - mx); all = the sum of every probs[e];
+// inv = 1 / all; then n_used serial rounds in lane 0 over shared memory, each taking the lowest index on a tie (a
+// strict '>') and marking the winner as picked, storing the NORMALISED weight w = p_best * inv and accumulating
+// those normalised weights into sum; finally denom = max(sum, min_sum) and w = w / denom * escale[ids[k]].
+//
+// The floor is applied to the normalised sum, never as a min_sum * all product: that product overflows (min_sum can
+// be FLT_MAX) where the reference's own arithmetic stays finite.  The maximum reduction's neutral value is negative
+// infinity for every lane, idle lanes included: with all-'-inf' logits the reference's maximum is -inf, its
+// probabilities are NaN, and its serial argmax leaves id 0 selected on every round, which only a true -inf neutral
+// reproduces.  NaN is not special-cased or clamped anywhere; the reference's arithmetic is reproduced as it is.
+//
+// One workgroup: the parallel parts are the maximum, the exp into shared memory and the total over all experts; the
+// serial part is the n_used argmax scans in lane 0 (about n_used * n_expert reads), exactly the reference's order.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint N_EXPERT = 128u;   // the shared capacity for the probabilities
+
+layout(binding = 0) readonly buffer L { float logits[]; };
+layout(binding = 1) readonly buffer E { float escale[]; };
+layout(binding = 2) buffer I { int ids[]; };   // read back by lane 0 for the experts' scales
+layout(binding = 3) buffer W { float weights[]; };
+
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    float scale;     // 1/sqrt(n_embd) for this model
+    float min_sum;   // the floor ggml's MoE graph puts under the gate sum: 6.103515625e-5
+} pc;
+
+shared float probs[N_EXPERT];
+shared float red[128];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+
+    // A true negative infinity, so all-'-inf' logits keep mx = -inf exactly as the reference's logits[0] * scale
+    // initialisation does.  Lanes at or beyond n_expert contribute the same neutral value.
+    float mx = -uintBitsToFloat(0x7f800000u);
+    for (uint e = lid; e < pc.n_expert; e += 128u) {
+        mx = max(mx, logits[e] * pc.scale);
+    }
+    red[lid] = mx;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            red[lid] = max(red[lid], red[lid + stride]);
+        }
+        barrier();
+    }
+    float my_sum = 0.0;
+    for (uint e = lid; e < pc.n_expert; e += 128u) {
+        probs[e] = exp(logits[e] * pc.scale - red[0]);
+        my_sum += probs[e];
+    }
+    barrier();
+    red[lid] = my_sum;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            red[lid] += red[lid + stride];
+        }
+        barrier();
+    }
+    const float all = red[0];   // the softmax's total over every expert, as the reference accumulates it
+    const float inv = 1.0 / all;
+
+    if (lid == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            uint best = 0u;
+            for (uint e = 1u; e < pc.n_expert; ++e) {
+                if (probs[e] > probs[best]) {
+                    best = e;
+                }
+            }
+            ids[k] = int(best);
+            weights[k] = probs[best] * inv;
+            sum += weights[k];
+            probs[best] = -1.0;
+        }
+        const float denom = max(sum, pc.min_sum);
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            weights[k] = weights[k] / denom * escale[uint(ids[k])];
+        }
+    }
+}

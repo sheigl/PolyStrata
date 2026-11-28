@@ -1,0 +1,58 @@
+// embed_q6k.comp - one row of a Q6_K token-embedding table, decoded to floats.
+//
+// The first stream of a decode is `rms_norm(token_embd[id] * sqrt(n_embd), token_embd_norm)`, so the id's row has
+// to become floats.  A Q6_K super-block is 210 bytes for 256 values (see matvec_q6_k.comp, whose decode this is);
+// one workgroup of 256 stages the row in shared memory first, because a block's 210 bytes leave the row start
+// unaligned, and then decodes one value a lane, 256 values an iteration.  `n` is a whole number of 256-value
+// super-blocks (2816 = 11 for this model).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 580u;   // shared words for a row: (row_bytes + 3 + 3) / 4
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) writeonly buffer O { float out_v[]; };
+
+layout(push_constant) uniform PC {
+    uint id;      // the row
+    uint n;       // values in the row
+    float scale;  // the embedding scale, sqrt(n_embd) for this model
+} pc;
+
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint blocks = pc.n / 256u;
+    const uint row_bytes = blocks * 210u;
+    const uint row_off = pc.id * row_bytes;
+    const uint shift = row_off & 3u;
+    const uint uints = (row_bytes + shift + 3u) / 4u;
+
+    for (uint i = lid; i < uints; i += 256u) {
+        sh[i] = w[(row_off >> 2) + i];
+    }
+    barrier();
+
+    for (uint i = lid; i < pc.n; i += 256u) {
+        const uint b = i >> 8u;            // the super-block
+        const uint v = i & 255u;           // the value in it
+        const uint hf = v >> 7u;           // 0: values 0..127, 1: 128..255
+        const uint g = (v >> 5u) & 3u;     // the 32-value group within the half
+        const uint l = v & 31u;            // the value in the group
+        const uint off = b * 210u + shift;
+        const float d = unpackHalf2x16(sbyte(off + 208u) | (sbyte(off + 209u) << 8)).x;
+        const uint ql = sbyte(off + hf * 64u + (g & 1u) * 32u + l);
+        const uint qh = sbyte(off + 128u + hf * 32u + l);
+        const uint nib = (ql >> ((g >> 1u) * 4u)) & 0xFu;
+        const int q = int(nib | (((qh >> (g * 2u)) & 3u) << 4)) - 32;
+        const uint sc = uint(hf * 8u + l / 16u + g * 2u);
+        const int s = int(int(sbyte(off + 192u + sc) << 24) >> 24);
+        out_v[i] = d * float(s) * float(q) * pc.scale;
+    }
+}

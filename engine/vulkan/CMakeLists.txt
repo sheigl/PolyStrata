@@ -28,7 +28,8 @@ message(STATUS "strata-vulkan: Vulkan ${Vulkan_VERSION}, glslc ${GLSLC}")
 # Each shader becomes a header in the build folder: a named uint32_t array whose body is glslc's -mfmt=c output.
 # The .inc is compiled at build time; the .h that includes it is written here, at configure time.
 set(STRATA_VK_SHADERS rms_norm matvec_f32 matvec_bf16 matvec_q8_0 matvec_q5_0 matvec_q4_k matvec_q6_k matvec_nvfp4 attention_rel router_topk
-    qkv_prep embed_row embed_q4k silu_mul add mix conv_add situ_mul moe_sum cat_norm gate softcap)
+    qkv_prep embed_row embed_q4k silu_mul add mix conv_add situ_mul moe_sum cat_norm gate softcap
+    geglu_mul router_softmax_topk embed_q6k)
 set(STRATA_VK_SHADER_FILES "")
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 foreach(shader ${STRATA_VK_SHADERS})
@@ -84,6 +85,14 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_attention_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_attention_test COMMAND strata_vulkan_attention_test)
   set_tests_properties(strata_vulkan_attention_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # Gemma 4's GeGLU, router and Q6_K embedding row against CPU references on the card.  The Q6_K part also checks
+  # the file's own token_embd rows when STRATA_VK_MODEL is set; without it the synthetic part still runs.
+  add_executable(strata_vulkan_gemma4_kernels_test tests/gemma4_kernels_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_kernels_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_kernels_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_gemma4_kernels_test COMMAND strata_vulkan_gemma4_kernels_test)
+  set_tests_properties(strata_vulkan_gemma4_kernels_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   # Needs a model file, so it is run by hand: --model MODEL.gguf [--tensor NAME] [--device N]
   add_executable(strata_vulkan_real_test tests/gguf_real_test.cpp ${STRATA_VK_SHADER_FILES})
