@@ -45,6 +45,8 @@ public:
     const std::string& piece(int32_t id) const;
     // EOS, plus the file's other end-of-generation tokens (<eos>, <turn|>, <|tool_response>) when present.
     bool is_stop(int32_t id) const;
+    // The same set as ids, for a caller that has to ban their logits (--ignore-eos) rather than stop on them.
+    const std::vector<int32_t>& stop_ids() const { return stops_; }
 
 private:
     // A special token the text is cut around: control, user-defined or unknown type.

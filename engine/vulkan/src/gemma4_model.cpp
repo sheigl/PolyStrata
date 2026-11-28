@@ -1,0 +1,929 @@
+// gemma4_model.cpp - see gemma4_model.hpp.
+//
+// The graph is .opencode/plan/vk4-gemma4-vulkan.md §3, in the buffer list and per-token order of §10.  A layer is
+// two sequences, as the Inkling runner's visits are: the attention, the three FFN input norms, the router and the
+// dense MLP; then a host readback of the router's ids and weights; then the picked experts' slices and the tail.
+// Reading the router back is what ends the first sequence (the expert matvecs address slices the ids choose), and it
+// is the one host round trip a layer has besides the slices themselves.
+#include "gemma4_model.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "add.h"
+#include "attn_gemma4.h"
+#include "embed_q6k.h"
+#include "geglu_mul.h"
+#include "matvec_f32.h"
+#include "matvec_q4_k.h"
+#include "matvec_q5_0.h"
+#include "matvec_q6_k.h"
+#include "matvec_q8_0.h"
+#include "moe_sum.h"
+#include "qk_rope.h"
+#include "rms_norm.h"
+#include "router_softmax_topk.h"
+#include "scale.h"
+#include "softcap.h"
+
+namespace strata::vk {
+namespace {
+
+using gguf::File;
+using gguf::Tensor;
+using gguf::Type;
+
+// 16 bytes past every weight buffer and every expert slice, per §6's padding note: a Q6_K row is 210-byte blocks, so
+// a row's start is not always word aligned and the staged last word can reach past the row; the file's own last
+// token_embd row starts at an offset that is 2 mod 4.
+constexpr uint64_t kPad = 16;
+
+enum Kind { kF32, kQ8_0, kQ5_0, kQ4_K, kQ6_K };
+
+Kind kind_of(Type type, const std::string& name) {
+    switch (type) {
+        case Type::F32: return kF32;
+        case Type::Q8_0: return kQ8_0;
+        case Type::Q5_0: return kQ5_0;
+        case Type::Q4_K: return kQ4_K;
+        case Type::Q6_K: return kQ6_K;
+        default:
+            throw std::runtime_error("gemma4: " + name + " is " + gguf::type_name(type) +
+                                     "; this port has no Vulkan matvec shader for that type");
+    }
+}
+
+// The matvec shape rules §6/S4 checks while loading, so a wrong tensor names itself instead of running.
+uint32_t kind_block(Kind kind) {
+    if (kind == kQ4_K || kind == kQ6_K) return 256;
+    if (kind == kQ8_0 || kind == kQ5_0) return 32;
+    return 4;   // F32: the shader reads the input a vec4 at a time
+}
+
+// The bytes of one row of `k` values: the quantized block's bytes, or four a value for F32.
+uint64_t row_bytes_of(Kind kind, uint32_t k) {
+    switch (kind) {
+        case kQ4_K: return static_cast<uint64_t>(k / 256) * 144;
+        case kQ6_K: return static_cast<uint64_t>(k / 256) * 210;
+        case kQ8_0: return static_cast<uint64_t>(k / 32) * 34;
+        case kQ5_0: return static_cast<uint64_t>(k / 32) * 22;
+        default: return static_cast<uint64_t>(k) * 4;
+    }
+}
+
+// `run.cpp`'s formula: the shared staging words a matvec's workgroup needs for a row of `k` values.
+uint32_t spec_words(Kind kind, uint32_t k) {
+    switch (kind) {
+        case kQ8_0: return (k / 32 * 34 + 3) / 4;
+        case kQ5_0: return (k / 32 * 22 + 3) / 4;
+        case kQ4_K: return k / 256 * 36;
+        case kQ6_K: return (k / 256 * 210 + 3) / 4;
+        default: return 0;
+    }
+}
+
+const uint32_t* spirv_of(Kind kind, size_t& words) {
+    switch (kind) {
+        case kQ4_K: words = sizeof(matvec_q4_k_spv) / sizeof(uint32_t); return matvec_q4_k_spv;
+        case kQ6_K: words = sizeof(matvec_q6_k_spv) / sizeof(uint32_t); return matvec_q6_k_spv;
+        case kQ5_0: words = sizeof(matvec_q5_0_spv) / sizeof(uint32_t); return matvec_q5_0_spv;
+        case kQ8_0: words = sizeof(matvec_q8_0_spv) / sizeof(uint32_t); return matvec_q8_0_spv;
+        default: words = sizeof(matvec_f32_spv) / sizeof(uint32_t); return matvec_f32_spv;
+    }
+}
+
+struct PushRms {
+    uint32_t n;
+    float eps;
+    float scale;
+};
+struct PushMatvec {
+    uint32_t rows;
+    uint32_t k;
+    uint32_t row0;
+    uint32_t x_base;
+    uint32_t y_base;
+};
+struct PushAdd {
+    uint32_t n;
+};
+struct PushScale {
+    uint32_t n;
+    float s;
+};
+struct PushEmbed {
+    uint32_t id;
+    uint32_t n;
+    float scale;
+};
+struct PushRope {
+    uint32_t n_head;
+    uint32_t n_kv;
+    uint32_t dim;
+    uint32_t n_rot;
+    uint32_t pos;
+    uint32_t ring;
+    uint32_t k_base;
+    uint32_t v_base;
+    uint32_t has_factors;
+    uint32_t v_is_k;
+    float eps;
+    float rope_base;
+};
+struct PushAttn {
+    uint32_t n_kv;
+    uint32_t dim;
+    uint32_t pos;
+    uint32_t window;
+    uint32_t k_base;
+    uint32_t v_base;
+    uint32_t per;
+};
+struct PushRoute {
+    uint32_t n_expert;
+    uint32_t n_used;
+    float scale;
+    float min_sum;
+};
+struct PushGeglu {
+    uint32_t n;
+};
+struct PushMoeSum {
+    uint32_t n;
+    uint32_t n_used;
+};
+struct PushSoftcap {
+    uint32_t n;
+    float cap;
+};
+
+// One weight matrix: the file's blocks, the shape the graph uses it with, and (once uploaded) the card's copy.
+struct Mat {
+    Kind kind = kF32;
+    uint32_t rows = 0;   // rows in use (an expert tensor: rows per expert)
+    uint32_t k = 0;      // values a row
+    uint64_t row_bytes = 0;
+    const File* file = nullptr;
+    const Tensor* tensor = nullptr;
+    Buffer device;
+
+    std::vector<uint8_t> rows_at(uint32_t first, uint32_t count) const {
+        return file->read(*tensor, static_cast<uint64_t>(first) * row_bytes, static_cast<uint64_t>(count) * row_bytes);
+    }
+};
+
+struct Layer {
+    bool swa = true;
+    uint32_t n_head = 0;
+    uint32_t n_kv = 0;
+    uint32_t dim = 0;
+    uint32_t n_rot = 0;
+    uint32_t hq = 0;
+    uint32_t kvl = 0;
+    uint32_t cap = 0;        // KV rows: the window of a sliding-window layer, the context of a full one
+    float rope_base = 10000.0f;
+    float out_scale = 1.0f;
+
+    Buffer attn_norm, post_attention_norm, ffn_norm, pre_ffw_norm_2, post_ffw_norm_1, post_ffw_norm_2, post_ffw_norm;
+    Buffer gate_inp_scale, down_exps_scale, q_norm, k_norm;
+    Mat attn_q, attn_k, attn_v, attn_output, ffn_gate_inp, ffn_gate, ffn_up, ffn_down;
+    Mat gu, down;   // ffn_gate_up_exps and ffn_down_exps, read from the file per token
+    uint32_t gu_slot = 0;     // which ExpertSlot layout this layer's gate/up tensor has
+    uint32_t down_slot = 0;
+    Buffer keys, vals;
+};
+
+// One expert tensor layout's device slots: `n_used` copies of one expert's rows, back to back.  The file's quant type
+// varies between layers (this file has Q8_0 and Q5_0 down projections), so a layout is keyed by (type, k, rows).
+struct ExpertSlot {
+    Kind kind = kF32;
+    uint32_t k = 0;            // values a row
+    uint32_t rows = 0;         // rows one expert has
+    uint64_t row_bytes = 0;
+    size_t bytes = 0;          // one expert's bytes
+    Buffer device;
+    std::vector<uint8_t> host;   // the host copy an upload comes from, reused every layer
+};
+
+}  // namespace
+
+struct Gemma4Model::Impl {
+    const File* file = nullptr;
+    Device* dev = nullptr;
+    Stats stats;
+
+    uint32_t n_layers = 0;
+    uint32_t n_embd = 0;
+    uint32_t n_ff = 0;
+    uint32_t e_ff = 0;       // an expert's feed-forward width (704)
+    uint32_t n_expert = 0;
+    uint32_t n_used = 0;
+    uint32_t vocab = 0;
+    uint32_t ctx = 0;
+    uint32_t window = 0;
+    float eps = 1e-6f;
+    float softcap = 30.0f;
+
+    std::vector<Layer> stack;
+
+    // Globals: the tied embedding table (also the output head), the output norm and the full layers' factors.
+    Mat emb;
+    Buffer output_norm;
+    Buffer rope_factors;   // 256 F32; bound only where has_factors is set
+    Buffer dummy;          // a 16-byte stand-in for a binding a layer does not use
+
+    // Working buffers, sized for the widest layer type.
+    Buffer r, xn, xn2, rin, cur, mlp, mlpn, fo, hidden, ao;
+    Buffer q, att, kraw, vraw;
+    Buffer g, u, h;
+    Buffer eg, eu, eh, ey;
+    Buffer router_logits, ids, wts;
+    Buffer logits_full, capped;
+
+    // The picked experts' slices, one device buffer per expert layout (see ExpertSlot).  A slot keeps the file's row
+    // order inside an expert (704 gate rows, then 704 up rows), so a matvec addresses it with the file's own row
+    // numbering shifted by the slot.
+    std::vector<ExpertSlot> gu_slots, down_slots;
+
+    // Kernels: one each, plus one matvec pipeline per (type, k).
+    Kernel kn_rms, kn_add, kn_scale, kn_embed, kn_rope, kn_attn_swa, kn_attn_full, kn_route, kn_geglu, kn_sum,
+        kn_softcap;
+    std::map<std::pair<int, uint32_t>, Kernel> matvecs;
+
+    // Diagnostics (plan §9, VK4-S4-4): null unless Gemma4Params asked for them, so the default path writes nothing.
+    std::FILE* router_out = nullptr;
+    std::FILE* logits_out = nullptr;
+    std::vector<Gemma4RouteForce> forces;
+
+    ~Impl();
+    void dump_router(uint32_t pos, uint32_t il, const std::vector<int32_t>& picked,
+                     const std::vector<float>& weights, const std::vector<float>& scores) const;
+    void dump_logits(uint32_t pos, uint32_t token);
+
+    // --- loading helpers
+    const Tensor& need(const std::string& name) const;
+    std::vector<float> f32(const std::string& name, size_t expect) const;
+    Buffer upload_bytes(const void* data, size_t bytes);
+    Buffer upload_tensor(const Tensor& tensor);
+    void check_shape(const std::string& name, const Tensor& tensor, uint32_t rows, uint32_t k,
+                     uint64_t copies = 1) const;
+    Mat mat(const std::string& name, uint32_t rows, uint32_t k);
+    Mat expert_mat(const std::string& name, uint32_t rows, uint32_t k, uint32_t experts);
+    Kernel& matvec(Kind kind, uint32_t k);
+
+    // --- the forward pass
+    void forward(int32_t token, uint32_t pos);
+    void mv(const Mat& m, const Buffer& x, Buffer& y, uint32_t rows, uint32_t row0 = 0, uint32_t x_base = 0,
+            uint32_t y_base = 0);
+    void mv(const Buffer& w, Kind kind, uint32_t k, const Buffer& x, Buffer& y, uint32_t rows, uint32_t row0,
+            uint32_t x_base, uint32_t y_base);
+    void rms(const Buffer& x, const Buffer& w, Buffer& y);
+    void add(const Buffer& a, const Buffer& b, Buffer& out);
+    void scale_stream(const Buffer& x, float s);
+    void layer_attention(Layer& L, uint32_t pos);
+    void layer_ffn_head(Layer& L);
+    void upload_experts(const Layer& L, const std::vector<int32_t>& picked);
+    void layer_tail(Layer& L);
+};
+
+const Tensor& Gemma4Model::Impl::need(const std::string& name) const {
+    const Tensor* tensor = file->find(name);
+    if (tensor == nullptr) throw std::runtime_error("gemma4: the file has no " + name);
+    return *tensor;
+}
+
+std::vector<float> Gemma4Model::Impl::f32(const std::string& name, size_t expect) const {
+    const Tensor& tensor = need(name);
+    if (tensor.type != Type::F32) {
+        throw std::runtime_error("gemma4: " + name + " is " + gguf::type_name(tensor.type) + ", expected F32");
+    }
+    std::vector<float> out(expect, 0.0f);
+    const std::vector<uint8_t> bytes = file->read(tensor);
+    if (bytes.size() < expect * sizeof(float)) {
+        throw std::runtime_error("gemma4: " + name + " holds " + std::to_string(bytes.size() / sizeof(float)) +
+                                 " values, expected " + std::to_string(expect));
+    }
+    std::memcpy(out.data(), bytes.data(), expect * sizeof(float));
+    return out;
+}
+
+// The optional per-expert down scale, shared by the model's loader and the synthetic-GGUF test.
+std::vector<float> load_optional_scale(const gguf::File& file, const std::string& name, size_t n) {
+    const gguf::Tensor* tensor = file.find(name);
+    if (tensor == nullptr) return std::vector<float>(n, 1.0f);
+    if (tensor->type != gguf::Type::F32) {
+        throw std::runtime_error("gemma4: " + name + " is " + gguf::type_name(tensor->type) + ", expected F32");
+    }
+    const std::vector<uint8_t> bytes = file.read(*tensor);
+    if (bytes.size() < n * sizeof(float)) {
+        throw std::runtime_error("gemma4: " + name + " holds " + std::to_string(bytes.size() / sizeof(float)) +
+                                 " values, expected " + std::to_string(n));
+    }
+    std::vector<float> out(n, 1.0f);
+    std::memcpy(out.data(), bytes.data(), n * sizeof(float));
+    return out;
+}
+
+Buffer Gemma4Model::Impl::upload_bytes(const void* data, size_t bytes) {
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    Buffer buffer = dev->create_buffer(bytes + (bytes == 0 ? 0 : kPad), usage, false);
+    buffer.upload(data, bytes);
+    stats.uploads += 1;
+    stats.upload_bytes += bytes;
+    return buffer;
+}
+
+Buffer Gemma4Model::Impl::upload_tensor(const Tensor& tensor) {
+    if (tensor.bytes == 0) throw std::runtime_error("gemma4: " + tensor.name + " has a type this port cannot size");
+    const std::vector<uint8_t> bytes = file->read(tensor);
+    if (bytes.size() != tensor.bytes) throw std::runtime_error("gemma4: short read of " + tensor.name);
+    return upload_bytes(bytes.data(), bytes.size());
+}
+
+void Gemma4Model::Impl::check_shape(const std::string& name, const Tensor& tensor, uint32_t rows, uint32_t k,
+                                   uint64_t copies) const {
+    const uint64_t file_k = tensor.dims.size() > 0 ? tensor.dims[0] : 0;
+    const uint64_t file_rows = tensor.dims.size() > 1 ? tensor.dims[1] : 1;
+    if (file_k != k || file_rows != rows) {
+        throw std::runtime_error("gemma4: " + name + " is " + std::to_string(file_k) + " x " +
+                                 std::to_string(file_rows) + ", the graph needs " + std::to_string(k) + " x " +
+                                 std::to_string(rows));
+    }
+    const Kind kind = kind_of(tensor.type, name);
+    const uint32_t block = kind_block(kind);
+    if (k % block != 0 || k % 64 != 0) {
+        throw std::runtime_error("gemma4: " + name + " has k = " + std::to_string(k) + ", which a " +
+                                 gguf::type_name(tensor.type) + " matvec cannot take (it needs k % " +
+                                 std::to_string(block) + " == 0 and k % 64 == 0)");
+    }
+    const uint64_t row_bytes = row_bytes_of(kind, k);
+    if (tensor.bytes != row_bytes * rows * copies) {
+        throw std::runtime_error("gemma4: " + name + " holds " + std::to_string(tensor.bytes) + " bytes, " +
+                                 std::to_string(row_bytes) + " x " + std::to_string(rows) +
+                                 (copies == 1 ? std::string() : " x " + std::to_string(copies)) + " expected");
+    }
+}
+
+Mat Gemma4Model::Impl::mat(const std::string& name, uint32_t rows, uint32_t k) {
+    const Tensor& tensor = need(name);
+    check_shape(name, tensor, rows, k);
+    Mat out;
+    out.kind = kind_of(tensor.type, name);
+    out.rows = rows;
+    out.k = k;
+    out.row_bytes = row_bytes_of(out.kind, k);
+    out.device = upload_tensor(tensor);
+    return out;
+}
+
+Mat Gemma4Model::Impl::expert_mat(const std::string& name, uint32_t rows, uint32_t k, uint32_t experts) {
+    const Tensor& tensor = need(name);
+    if (tensor.dims.size() != 3 || tensor.dims[2] != experts) {
+        throw std::runtime_error("gemma4: " + name + " is not a three-dimensional tensor of " +
+                                 std::to_string(experts) + " experts");
+    }
+    check_shape(name, tensor, rows, k, experts);   // dims[0] = k, dims[1] = rows per expert
+    Mat out;
+    out.kind = kind_of(tensor.type, name);
+    out.rows = rows;
+    out.k = k;
+    out.row_bytes = row_bytes_of(out.kind, k);
+    out.file = file;
+    out.tensor = &tensor;
+    return out;
+}
+
+Kernel& Gemma4Model::Impl::matvec(Kind kind, uint32_t k) {
+    const auto key = std::make_pair(static_cast<int>(kind), k);
+    const auto it = matvecs.find(key);
+    if (it != matvecs.end()) return it->second;
+    size_t words = 0;
+    const uint32_t* spirv = spirv_of(kind, words);
+    return matvecs.emplace(key, dev->create_kernel(spirv, words, 3, sizeof(PushMatvec), {spec_words(kind, k)}))
+        .first->second;
+}
+
+void Gemma4Model::Impl::mv(const Buffer& w, Kind kind, uint32_t k, const Buffer& x, Buffer& y, uint32_t rows,
+                           uint32_t row0, uint32_t x_base, uint32_t y_base) {
+    const PushMatvec push{rows, k, row0, x_base, y_base};
+    dev->sequence_dispatch(matvec(kind, k), {&w, &x, &y}, &push, sizeof(push), rows);
+}
+
+void Gemma4Model::Impl::mv(const Mat& m, const Buffer& x, Buffer& y, uint32_t rows, uint32_t row0, uint32_t x_base,
+                           uint32_t y_base) {
+    mv(m.device, m.kind, m.k, x, y, rows, row0, x_base, y_base);
+}
+
+void Gemma4Model::Impl::rms(const Buffer& x, const Buffer& w, Buffer& y) {
+    const PushRms push{n_embd, eps, 1.0f};
+    dev->sequence_dispatch(kn_rms, {&x, &w, &y}, &push, sizeof(push), 1);
+}
+
+void Gemma4Model::Impl::add(const Buffer& a, const Buffer& b, Buffer& out) {
+    const PushAdd push{n_embd};
+    dev->sequence_dispatch(kn_add, {&a, &b, &out}, &push, sizeof(push), (n_embd + 255) / 256);
+}
+
+void Gemma4Model::Impl::scale_stream(const Buffer& x, float s) {
+    const PushScale push{n_embd, s};
+    dev->sequence_dispatch(kn_scale, {&x}, &push, sizeof(push), (n_embd + 255) / 256);
+}
+
+// rms(r, attn_norm) -> q, k, (v); the per-head norms and the turn; the attention; the output projection; and the
+// residual.  §10 step 2.
+void Gemma4Model::Impl::layer_attention(Layer& L, uint32_t pos) {
+    rms(r, L.attn_norm, xn);
+    mv(L.attn_q, xn, q, L.hq);
+    mv(L.attn_k, xn, kraw, L.kvl);
+    if (L.swa) mv(L.attn_v, xn, vraw, L.kvl);
+
+    PushRope rope{};
+    rope.n_head = L.n_head;
+    rope.n_kv = L.n_kv;
+    rope.dim = L.dim;
+    rope.n_rot = L.n_rot;
+    rope.pos = pos;
+    rope.ring = L.swa ? window : 0u;
+    rope.has_factors = L.swa ? 0u : 1u;
+    rope.v_is_k = L.swa ? 0u : 1u;
+    rope.eps = eps;
+    rope.rope_base = L.rope_base;
+    const Buffer& vraw_in = L.swa ? vraw : kraw;   // a full layer's V is its raw key projection
+    const Buffer& factors = L.swa ? dummy : rope_factors;
+    dev->sequence_dispatch(kn_rope, {&q, &kraw, &vraw_in, &L.q_norm, &L.k_norm, &factors, &L.keys, &L.vals}, &rope,
+                           sizeof(rope), L.n_head + 2 * L.n_kv);
+
+    PushAttn attn{};
+    attn.n_kv = L.n_kv;
+    attn.dim = L.dim;
+    attn.pos = pos;
+    attn.window = L.swa ? window : 0u;
+    attn.per = L.n_head / L.n_kv;
+    dev->sequence_dispatch(L.swa ? kn_attn_swa : kn_attn_full, {&q, &L.keys, &L.vals, &att}, &attn, sizeof(attn),
+                           L.n_head);
+
+    mv(L.attn_output, att, ao, n_embd);
+    rms(ao, L.post_attention_norm, cur);
+    add(r, cur, r);
+}
+
+// The three input norms, the router, and the dense MLP beside the experts.  §10 step 3, up to the host readback.
+void Gemma4Model::Impl::layer_ffn_head(Layer& L) {
+    rms(r, L.gate_inp_scale, rin);
+    mv(L.ffn_gate_inp, rin, router_logits, n_expert);
+
+    PushRoute route{};
+    route.n_expert = n_expert;
+    route.n_used = n_used;
+    route.scale = 1.0f / std::sqrt(static_cast<float>(n_embd));
+    route.min_sum = 6.103515625e-05f;   // 2^-14, ggml's MoE graph floor under the picked weights' sum
+    dev->sequence_dispatch(kn_route, {&router_logits, &L.down_exps_scale, &ids, &wts}, &route, sizeof(route), 1);
+
+    rms(r, L.pre_ffw_norm_2, xn2);
+    rms(r, L.ffn_norm, xn);
+    mv(L.ffn_gate, xn, g, n_ff);
+    mv(L.ffn_up, xn, u, n_ff);
+    const PushGeglu geglu{n_ff};
+    dev->sequence_dispatch(kn_geglu, {&g, &u, &h}, &geglu, sizeof(geglu), (n_ff + 255) / 256);
+    mv(L.ffn_down, h, mlp, n_embd);
+    rms(mlp, L.post_ffw_norm_1, mlpn);
+}
+
+// The picked experts' slices go to their slots: one upload for gate/up, one for down, which is what S5 replaces with a
+// staging arena and in-sequence copies.
+void Gemma4Model::Impl::upload_experts(const Layer& L, const std::vector<int32_t>& picked) {
+    ExpertSlot& gu = gu_slots[L.gu_slot];
+    ExpertSlot& down = down_slots[L.down_slot];
+    for (uint32_t e = 0; e < n_used; ++e) {
+        const uint32_t id = static_cast<uint32_t>(picked[e]);
+        if (id >= n_expert) throw std::runtime_error("gemma4: the router picked expert " + std::to_string(id));
+        const std::vector<uint8_t> gate_up_rows = L.gu.rows_at(id * L.gu.rows, L.gu.rows);
+        std::memcpy(gu.host.data() + e * gu.bytes, gate_up_rows.data(), gu.bytes);
+        const std::vector<uint8_t> down_rows = L.down.rows_at(id * L.down.rows, L.down.rows);
+        std::memcpy(down.host.data() + e * down.bytes, down_rows.data(), down.bytes);
+    }
+    gu.device.upload(gu.host.data(), gu.host.size());
+    down.device.upload(down.host.data(), down.host.size());
+    stats.uploads += 2;
+    stats.upload_bytes += gu.host.size() + down.host.size();
+}
+
+// The experts' matvecs, their weighted sum, and the tail: two norms and an add, then the layer's scale.  §10 step 4.
+void Gemma4Model::Impl::layer_tail(Layer& L) {
+    const ExpertSlot& gu = gu_slots[L.gu_slot];
+    const ExpertSlot& down = down_slots[L.down_slot];
+    for (uint32_t e = 0; e < n_used; ++e) {
+        mv(gu.device, gu.kind, gu.k, xn2, eg, e_ff, e * gu.rows, 0, e * e_ff);
+        mv(gu.device, gu.kind, gu.k, xn2, eu, e_ff, e * gu.rows + e_ff, 0, e * e_ff);
+    }
+    const PushGeglu geglu{n_used * e_ff};
+    dev->sequence_dispatch(kn_geglu, {&eg, &eu, &eh}, &geglu, sizeof(geglu), (n_used * e_ff + 255) / 256);
+    for (uint32_t e = 0; e < n_used; ++e) {
+        mv(down.device, down.kind, down.k, eh, ey, n_embd, e * down.rows, e * e_ff, e * n_embd);
+    }
+    const PushMoeSum sum{n_embd, n_used};
+    dev->sequence_dispatch(kn_sum, {&ey, &wts, &fo}, &sum, sizeof(sum), (n_embd + 255) / 256);
+
+    rms(fo, L.post_ffw_norm_2, cur);
+    add(cur, mlpn, cur);
+    rms(cur, L.post_ffw_norm, fo);
+    add(r, fo, r);
+    scale_stream(r, L.out_scale);
+}
+
+Gemma4Model::Impl::~Impl() {
+    if (router_out != nullptr) std::fclose(router_out);
+    if (logits_out != nullptr) std::fclose(logits_out);
+}
+
+// One line per layer and position: the eight picked experts, their weights, and every router score after the model's
+// 1/sqrt(n_embd) scale, which is the tensor llama.cpp calls `ffn_moe_logits` (it applies the same factor to the
+// router's input, so the two agree up to fp32 rounding).
+void Gemma4Model::Impl::dump_router(uint32_t pos, uint32_t il, const std::vector<int32_t>& picked,
+                                    const std::vector<float>& weights, const std::vector<float>& scores) const {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(n_embd));
+    std::fprintf(router_out, "pos %u layer %u ids", pos, il);
+    for (uint32_t e = 0; e < n_used; ++e) std::fprintf(router_out, " %d", picked[e]);
+    std::fprintf(router_out, " w");
+    for (uint32_t e = 0; e < n_used; ++e) std::fprintf(router_out, " %.9g", weights[e]);
+    std::fprintf(router_out, " scores");
+    for (uint32_t e = 0; e < n_expert; ++e) std::fprintf(router_out, " %.9g", scores[e] * scale);
+    std::fprintf(router_out, "\n");
+}
+
+void Gemma4Model::Impl::dump_logits(uint32_t pos, uint32_t token) {
+    std::vector<float> row(vocab);
+    capped.download(row.data(), sizeof(float) * row.size());
+    const int32_t header[2] = {static_cast<int32_t>(pos), static_cast<int32_t>(token)};
+    std::fwrite(header, sizeof(header), 1, logits_out);
+    std::fwrite(row.data(), sizeof(float), row.size(), logits_out);
+    std::fflush(logits_out);
+}
+
+Gemma4Model::Gemma4Model(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Gemma4Model::~Gemma4Model() = default;
+Gemma4Model::Gemma4Model(Gemma4Model&&) noexcept = default;
+Gemma4Model& Gemma4Model::operator=(Gemma4Model&&) noexcept = default;
+
+Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Params& params) {
+    const auto started = std::chrono::steady_clock::now();
+    if (file.architecture() != "gemma4") {
+        throw std::runtime_error("gemma4: the file's architecture is '" + file.architecture() + "', not 'gemma4'");
+    }
+    auto model = std::unique_ptr<Impl>(new Impl());
+    Impl& m = *model;
+    m.file = &file;
+    m.dev = &device;
+
+    const std::string arch = "gemma4.";
+    m.n_layers = static_cast<uint32_t>(file.meta_u64(arch + "block_count"));
+    m.n_embd = static_cast<uint32_t>(file.meta_u64(arch + "embedding_length"));
+    m.n_ff = static_cast<uint32_t>(file.meta_u64(arch + "feed_forward_length"));
+    m.e_ff = static_cast<uint32_t>(file.meta_u64(arch + "expert_feed_forward_length"));
+    m.n_expert = static_cast<uint32_t>(file.meta_u64(arch + "expert_count"));
+    m.n_used = static_cast<uint32_t>(file.meta_u64(arch + "expert_used_count"));
+    m.window = static_cast<uint32_t>(file.meta_u64(arch + "attention.sliding_window"));
+    m.eps = file.meta_f32(arch + "attention.layer_norm_rms_epsilon", 1e-6f);
+    m.softcap = file.meta_f32(arch + "final_logit_softcapping", 30.0f);   // llama.cpp's gemma4 default
+    m.ctx = params.ctx;
+    if (m.n_layers == 0 || m.n_embd == 0 || m.n_ff == 0 || m.e_ff == 0 || m.n_expert == 0 || m.n_used == 0 ||
+        m.window == 0) {
+        throw std::runtime_error("gemma4: the file's shape metadata is incomplete");
+    }
+    if (m.n_used > 64) throw std::runtime_error("gemma4: " + std::to_string(m.n_used) + " experts per token");
+    if (m.softcap <= 0.0f) {
+        throw std::runtime_error("gemma4: final_logit_softcapping is " + std::to_string(m.softcap) +
+                                 "; this build's output head always applies the soft cap");
+    }
+    if (m.ctx == 0) throw std::runtime_error("gemma4: --ctx must be at least 1");
+    // The full layers' attention keeps ctx scores in shared memory (4 bytes each) beside a 512-value q and the
+    // reduction: past 8192 a two-pass softmax would be needed, which this milestone does not have.
+    if (m.ctx > 8192) {
+        throw std::runtime_error("gemma4: --ctx " + std::to_string(m.ctx) +
+                                 " is above 8192, the largest context this build's attention covers (it keeps one "
+                                 "score per position in shared memory)");
+    }
+
+    // Diagnostics (plan §9, VK4-S4-4): opened once here and null in every other run, so the default path writes
+    // nothing and reads nothing extra.  Each force is checked now, so a typo names itself instead of running.
+    if (!params.router_dump.empty()) {
+        m.router_out = std::fopen(params.router_dump.c_str(), "wb");
+        if (m.router_out == nullptr) throw std::runtime_error("gemma4: cannot write " + params.router_dump);
+    }
+    if (!params.logits_dump.empty()) {
+        m.logits_out = std::fopen(params.logits_dump.c_str(), "wb");
+        if (m.logits_out == nullptr) throw std::runtime_error("gemma4: cannot write " + params.logits_dump);
+    }
+    for (const Gemma4RouteForce& force : params.force_experts) {
+        if (force.layer >= m.n_layers || force.slot >= m.n_used || force.expert >= m.n_expert) {
+            throw std::runtime_error("gemma4: --force-expert " + std::to_string(force.layer) + ":" +
+                                     std::to_string(force.slot) + ":" + std::to_string(force.expert) +
+                                     " is outside this file's " + std::to_string(m.n_layers) + " layers, " +
+                                     std::to_string(m.n_used) + " slots and " + std::to_string(m.n_expert) +
+                                     " experts");
+        }
+    }
+    m.forces = params.force_experts;
+
+    // Variant guards, as the reference loader has them: Gemma 4 does not apply these, so a file that sets them is a
+    // different model than the graph below implements.
+    if (file.meta_u64(arch + "attention.shared_kv_layers", 0) != 0) {
+        throw std::runtime_error("gemma4: attention.shared_kv_layers is not 0; this build implements only the "
+                                 "unshared Gemma 4 attention");
+    }
+    if (file.meta_u64(arch + "embedding_length_per_layer_input", 0) != 0) {
+        throw std::runtime_error("gemma4: embedding_length_per_layer_input is not 0; this build implements only the "
+                                 "plain Gemma 4 embedding");
+    }
+
+    // The query head count is one number for every layer; the key/value count and the sliding-window pattern are
+    // per layer, as llama.cpp reads them (n_head(), n_head_kv(i), is_swa(i)).
+    const uint32_t n_head = static_cast<uint32_t>(file.meta_u64(arch + "attention.head_count"));
+    const auto kv_heads = file.meta_array(arch + "attention.head_count_kv");
+    const auto pattern = file.meta_array(arch + "attention.sliding_window_pattern");
+    if (n_head == 0 || kv_heads.size() < m.n_layers || pattern.size() < m.n_layers) {
+        throw std::runtime_error("gemma4: the file's per-layer head counts are short");
+    }
+    const uint32_t dim_full = static_cast<uint32_t>(file.meta_u64(arch + "attention.key_length"));
+    const uint32_t dim_swa = static_cast<uint32_t>(file.meta_u64(arch + "attention.key_length_swa", dim_full));
+    const uint32_t n_rot_full = static_cast<uint32_t>(file.meta_u64(arch + "rope.dimension_count", dim_full));
+    const uint32_t n_rot_swa = static_cast<uint32_t>(file.meta_u64(arch + "rope.dimension_count_swa", dim_swa));
+    const float base_full = file.meta_f32(arch + "rope.freq_base", 10000.0f);
+    const float base_swa = file.meta_f32(arch + "rope.freq_base_swa", base_full);
+
+    const Tensor& emb = m.need("token_embd.weight");
+    if (emb.dims.size() != 2 || emb.dims[0] != m.n_embd) {
+        throw std::runtime_error("gemma4: token_embd.weight is not " + std::to_string(m.n_embd) + " values a row");
+    }
+    m.vocab = static_cast<uint32_t>(emb.dims[1]);
+    if (file.find("output.weight") != nullptr) {
+        throw std::runtime_error("gemma4: the file has an output.weight; this build implements the tied head only");
+    }
+
+    // --- the kernels
+    const auto kernel = [&](const uint32_t* spirv, size_t words, uint32_t bindings, uint32_t push_bytes,
+                            std::vector<uint32_t> spec = {}) {
+        return device.create_kernel(spirv, words, bindings, push_bytes, std::move(spec));
+    };
+    m.kn_rms = kernel(rms_norm_spv, sizeof(rms_norm_spv) / sizeof(uint32_t), 3, sizeof(PushRms));
+    m.kn_add = kernel(add_spv, sizeof(add_spv) / sizeof(uint32_t), 3, sizeof(PushAdd));
+    m.kn_scale = kernel(scale_spv, sizeof(scale_spv) / sizeof(uint32_t), 1, sizeof(PushScale));
+    m.kn_embed = kernel(embed_q6k_spv, sizeof(embed_q6k_spv) / sizeof(uint32_t), 2, sizeof(PushEmbed),
+                        {static_cast<uint32_t>((static_cast<uint64_t>(m.n_embd) / 256 * 210 + 3 + 3) / 4)});
+    m.kn_rope = kernel(qk_rope_spv, sizeof(qk_rope_spv) / sizeof(uint32_t), 8, sizeof(PushRope));
+    m.kn_attn_swa = kernel(attn_gemma4_spv, sizeof(attn_gemma4_spv) / sizeof(uint32_t), 4, sizeof(PushAttn),
+                           {m.window});
+    m.kn_attn_full =
+        kernel(attn_gemma4_spv, sizeof(attn_gemma4_spv) / sizeof(uint32_t), 4, sizeof(PushAttn), {m.ctx});
+    m.kn_route = kernel(router_softmax_topk_spv, sizeof(router_softmax_topk_spv) / sizeof(uint32_t), 4,
+                        sizeof(PushRoute), {m.n_expert});
+    m.kn_geglu = kernel(geglu_mul_spv, sizeof(geglu_mul_spv) / sizeof(uint32_t), 3, sizeof(PushGeglu));
+    m.kn_sum = kernel(moe_sum_spv, sizeof(moe_sum_spv) / sizeof(uint32_t), 3, sizeof(PushMoeSum));
+    m.kn_softcap = kernel(softcap_spv, sizeof(softcap_spv) / sizeof(uint32_t), 2, sizeof(PushSoftcap));
+
+    // --- the globals
+    m.emb.kind = kind_of(emb.type, emb.name);
+    if (m.emb.kind != kQ6_K) {
+        throw std::runtime_error(std::string("gemma4: token_embd.weight is ") + gguf::type_name(emb.type) +
+                                 "; embed_q6k decodes only Q6_K");
+    }
+    m.emb.rows = m.vocab;
+    m.emb.k = m.n_embd;
+    m.emb.row_bytes = row_bytes_of(m.emb.kind, m.n_embd);
+    if (emb.bytes != m.emb.row_bytes * m.vocab) {
+        throw std::runtime_error("gemma4: token_embd.weight holds " + std::to_string(emb.bytes) + " bytes, " +
+                                 std::to_string(m.emb.row_bytes) + " x " + std::to_string(m.vocab) + " expected");
+    }
+    m.emb.device = m.upload_tensor(emb);
+    {
+        const std::vector<float> norm = m.f32("output_norm.weight", m.n_embd);
+        m.output_norm = m.upload_bytes(norm.data(), sizeof(float) * norm.size());
+        const std::vector<float> factors = m.f32("rope_freqs.weight", n_rot_full / 2);
+        m.rope_factors = m.upload_bytes(factors.data(), sizeof(float) * factors.size());
+        const uint8_t zeros[16] = {};
+        m.dummy = m.upload_bytes(zeros, sizeof(zeros));
+    }
+
+    // --- the layers
+    m.stack.resize(m.n_layers);
+    for (uint32_t il = 0; il < m.n_layers; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        for (const char* scale : {"ffn_gate_exps.scale", "ffn_up_exps.scale", "ffn_gate_up_exps.scale"}) {
+            if (file.find(b + scale) != nullptr) {
+                throw std::runtime_error("gemma4: " + b + scale +
+                                         " is present; Gemma 4 does not scale the experts' gate/up weights, so this "
+                                         "file is not the variant this build implements");
+            }
+        }
+        Layer& L = m.stack[il];
+        L.swa = pattern[il] != 0;
+        L.n_head = n_head;
+        L.n_kv = static_cast<uint32_t>(kv_heads[il]);
+        L.dim = L.swa ? dim_swa : dim_full;
+        L.n_rot = L.swa ? n_rot_swa : n_rot_full;
+        L.rope_base = L.swa ? base_swa : base_full;
+        L.hq = L.n_head * L.dim;
+        L.kvl = L.n_kv * L.dim;
+        L.cap = L.swa ? m.window : m.ctx;
+        if (L.n_kv == 0 || L.n_head % L.n_kv != 0) {
+            throw std::runtime_error("gemma4: layer " + std::to_string(il) + " has " + std::to_string(L.n_head) +
+                                     " query heads and " + std::to_string(L.n_kv) + " key heads");
+        }
+        if (L.n_rot > L.dim) {
+            throw std::runtime_error("gemma4: layer " + std::to_string(il) + " turns " + std::to_string(L.n_rot) +
+                                     " of " + std::to_string(L.dim) + " values");
+        }
+
+        const auto vec = [&](const char* name, size_t n) {
+            const std::vector<float> values = m.f32(b + name, n);
+            return m.upload_bytes(values.data(), sizeof(float) * values.size());
+        };
+        L.attn_norm = vec("attn_norm.weight", m.n_embd);
+        L.post_attention_norm = vec("post_attention_norm.weight", m.n_embd);
+        L.ffn_norm = vec("ffn_norm.weight", m.n_embd);
+        L.pre_ffw_norm_2 = vec("pre_ffw_norm_2.weight", m.n_embd);
+        L.post_ffw_norm_1 = vec("post_ffw_norm_1.weight", m.n_embd);
+        L.post_ffw_norm_2 = vec("post_ffw_norm_2.weight", m.n_embd);
+        L.post_ffw_norm = vec("post_ffw_norm.weight", m.n_embd);
+        L.gate_inp_scale = vec("ffn_gate_inp.scale", m.n_embd);
+        L.q_norm = vec("attn_q_norm.weight", L.dim);   // one head_dim-long vector, shared by every head
+        L.k_norm = vec("attn_k_norm.weight", L.dim);
+        {
+            // Optional in Gemma 4: an absent tensor means ones, never a zero weight (plan §3; reference loader).
+            const std::vector<float> scale = load_optional_scale(*m.file, b + "ffn_down_exps.scale", m.n_expert);
+            L.down_exps_scale = m.upload_bytes(scale.data(), sizeof(float) * scale.size());
+        }
+        L.out_scale = m.f32(b + "layer_output_scale.weight", 1)[0];
+
+        L.attn_q = m.mat(b + "attn_q.weight", L.hq, m.n_embd);
+        L.attn_k = m.mat(b + "attn_k.weight", L.kvl, m.n_embd);
+        if (L.swa) L.attn_v = m.mat(b + "attn_v.weight", L.kvl, m.n_embd);
+        L.attn_output = m.mat(b + "attn_output.weight", m.n_embd, L.hq);
+        L.ffn_gate_inp = m.mat(b + "ffn_gate_inp.weight", m.n_expert, m.n_embd);
+        L.ffn_gate = m.mat(b + "ffn_gate.weight", m.n_ff, m.n_embd);
+        L.ffn_up = m.mat(b + "ffn_up.weight", m.n_ff, m.n_embd);
+        L.ffn_down = m.mat(b + "ffn_down.weight", m.n_embd, m.n_ff);
+        L.gu = m.expert_mat(b + "ffn_gate_up_exps.weight", 2 * m.e_ff, m.n_embd, m.n_expert);
+        L.down = m.expert_mat(b + "ffn_down_exps.weight", m.n_embd, m.e_ff, m.n_expert);
+
+        const VkBufferUsageFlags kv_usage =
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        const uint64_t kv_bytes = sizeof(float) * static_cast<uint64_t>(L.cap) * L.kvl;
+        L.keys = device.create_buffer(kv_bytes, kv_usage, false);
+        L.vals = device.create_buffer(kv_bytes, kv_usage, false);
+        // The caches are not zeroed: qk_rope writes row `pos` (or pos % window) before any attention reads it, and
+        // every row the attention reads at `pos` was written by an earlier position of the same sequence.
+    }
+
+    // --- the working buffers, sized for the widest layer type
+    const VkBufferUsageFlags any = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto make = [&](size_t floats) { return device.create_buffer(sizeof(float) * floats, any, false); };
+    uint32_t hq_max = 0;
+    uint32_t kvl_max = 0;
+    for (const Layer& L : m.stack) {
+        hq_max = std::max(hq_max, L.hq);
+        kvl_max = std::max(kvl_max, L.kvl);
+    }
+    m.r = make(m.n_embd);
+    m.xn = make(m.n_embd);
+    m.xn2 = make(m.n_embd);
+    m.rin = make(m.n_embd);
+    m.cur = make(m.n_embd);
+    m.mlp = make(m.n_embd);
+    m.mlpn = make(m.n_embd);
+    m.fo = make(m.n_embd);
+    m.hidden = make(m.n_embd);
+    m.ao = make(m.n_embd);
+    m.q = make(hq_max);
+    m.att = make(hq_max);
+    m.kraw = make(kvl_max);
+    m.vraw = make(kvl_max);
+    m.g = make(m.n_ff);
+    m.u = make(m.n_ff);
+    m.h = make(m.n_ff);
+    m.eg = make(static_cast<size_t>(m.n_used) * m.e_ff);
+    m.eu = make(static_cast<size_t>(m.n_used) * m.e_ff);
+    m.eh = make(static_cast<size_t>(m.n_used) * m.e_ff);
+    m.ey = make(static_cast<size_t>(m.n_used) * m.n_embd);
+    m.router_logits = make(m.n_expert);
+    m.ids = device.create_buffer(sizeof(int32_t) * m.n_used, any, false);
+    m.wts = make(m.n_used);
+    m.logits_full = make(m.vocab);
+    m.capped = make(m.vocab);
+
+    // --- the expert slots: one device buffer per distinct expert layout, one upload each per layer
+    const auto slot_for = [&](std::vector<ExpertSlot>& slots, const Mat& weights) -> uint32_t {
+        for (uint32_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].kind == weights.kind && slots[i].k == weights.k && slots[i].rows == weights.rows) {
+                return i;
+            }
+        }
+        ExpertSlot slot;
+        slot.kind = weights.kind;
+        slot.k = weights.k;
+        slot.rows = weights.rows;
+        slot.row_bytes = weights.row_bytes;
+        slot.bytes = static_cast<size_t>(weights.rows) * weights.row_bytes;
+        slot.host.assign(slot.bytes * m.n_used, 0);
+        slot.device = device.create_buffer(slot.bytes * m.n_used + kPad, any, false);
+        slots.push_back(std::move(slot));
+        return static_cast<uint32_t>(slots.size() - 1);
+    };
+    for (Layer& L : m.stack) {
+        L.gu_slot = slot_for(m.gu_slots, L.gu);
+        L.down_slot = slot_for(m.down_slots, L.down);
+    }
+
+    // Every matvec pipeline now, not on the first token that needs it: a pipeline is built once per (type, k) and
+    // there is no reason to create one inside a token's graph.
+    m.matvec(m.emb.kind, m.emb.k);
+    for (const Layer& L : m.stack) {
+        for (const Mat* w : {&L.attn_q, &L.attn_k, &L.attn_v, &L.attn_output, &L.ffn_gate_inp, &L.ffn_gate,
+                             &L.ffn_up, &L.ffn_down, &L.gu, &L.down}) {
+            if (w->k != 0) m.matvec(w->kind, w->k);
+        }
+    }
+
+    m.stats.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return Gemma4Model(std::move(model));
+}
+
+void Gemma4Model::Impl::forward(int32_t token, uint32_t pos) {
+    if (token < 0 || static_cast<uint32_t>(token) >= vocab) {
+        throw std::runtime_error("gemma4: token " + std::to_string(token) + " is outside the vocabulary");
+    }
+    if (pos >= ctx) {
+        throw std::runtime_error("gemma4: position " + std::to_string(pos) + " is at or past --ctx " +
+                                 std::to_string(ctx) + "; a full layer's cache holds exactly --ctx rows");
+    }
+
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        Layer& L = stack[il];
+        dev->sequence_begin();
+        if (il == 0) {
+            const PushEmbed push{static_cast<uint32_t>(token), n_embd, std::sqrt(static_cast<float>(n_embd))};
+            dev->sequence_dispatch(kn_embed, {&emb.device, &r}, &push, sizeof(push), 1);
+        }
+        layer_attention(L, pos);
+        layer_ffn_head(L);
+        dev->sequence_end();
+        stats.sequences += 1;
+
+        std::vector<int32_t> picked(n_used);
+        std::vector<float> weights(n_used);
+        ids.download(picked.data(), sizeof(int32_t) * n_used);
+        wts.download(weights.data(), sizeof(float) * n_used);
+
+        for (const Gemma4RouteForce& force : forces) {
+            if (force.layer != il) continue;
+            if (force.pos >= 0 && static_cast<uint32_t>(force.pos) != pos) continue;
+            std::fprintf(stderr, "route force: pos %u layer %u slot %u: %d -> %u\n", pos, il, force.slot,
+                         picked[force.slot], force.expert);
+            picked[force.slot] = static_cast<int32_t>(force.expert);
+        }
+        if (router_out != nullptr) {
+            std::vector<float> scores(n_expert);
+            router_logits.download(scores.data(), sizeof(float) * n_expert);
+            dump_router(pos, il, picked, weights, scores);
+        }
+
+        upload_experts(L, picked);
+        dev->sequence_begin();
+        layer_tail(L);
+        dev->sequence_end();
+        stats.sequences += 1;
+    }
+
+    dev->sequence_begin();
+    rms(r, output_norm, hidden);
+    mv(emb, hidden, logits_full, vocab);
+    const PushSoftcap cap{vocab, softcap};
+    dev->sequence_dispatch(kn_softcap, {&logits_full, &capped}, &cap, sizeof(cap), (vocab + 255) / 256);
+    dev->sequence_end();
+    stats.sequences += 1;
+
+    if (logits_out != nullptr) dump_logits(pos, token);
+}
+
+void Gemma4Model::forward(int32_t token, uint32_t pos) { impl_->forward(token, pos); }
+
+const Buffer& Gemma4Model::logits() const { return impl_->capped; }
+Buffer& Gemma4Model::logits() { return impl_->capped; }
+uint32_t Gemma4Model::vocab() const { return impl_->vocab; }
+uint32_t Gemma4Model::n_embd() const { return impl_->n_embd; }
+uint32_t Gemma4Model::context() const { return impl_->ctx; }
+uint32_t Gemma4Model::layers() const { return impl_->n_layers; }
+uint32_t Gemma4Model::experts() const { return impl_->n_expert; }
+const Gemma4Model::Stats& Gemma4Model::stats() const { return impl_->stats; }
+
+}  // namespace strata::vk

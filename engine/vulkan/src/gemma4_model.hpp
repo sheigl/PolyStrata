@@ -1,0 +1,98 @@
+// gemma4_model.hpp - Gemma 4 (26B-A4B) on the Vulkan port: the weights, the buffers and the one-token forward pass.
+//
+// The model is loaded once from the GGUF and stays on the card, except the routed experts: their 15.1 GB cannot fit
+// in an 8 GB card, so an expert's two slices are read from the file when the router picks it and uploaded to one of
+// eight slots (that is the S4 behaviour; S5 replaces the per-slice upload with a staging arena and S6 adds a cache).
+//
+// The forward pass is the reference's graph, engine/src/poly/gemma4.cpp (layer_head / attn / mlp / moe_shared /
+// layer_tail) and llama.cpp's src/models/gemma4.cpp, in the order .opencode/plan/vk4-gemma4-vulkan.md §3 and §10
+// give it: embed once, thirty layers, then the tied output head and the soft cap.  Everything is fp32 here where the
+// two references quantize activations to Q8_1 and store KV in fp16; that is a deliberate difference (ours is the
+// more accurate side), and it is why the golden harness can meet a near-tie argmax flip.
+//
+// The context rule: `forward(token, pos)` refuses `pos >= ctx`, and the caller must have run every earlier position
+// of this sequence.  A full layer's cache holds `ctx` rows and its attention reads rows [0..pos], so keeping
+// prompt + generated within `ctx` is what keeps the full layers' rows inside their buffer.
+#pragma once
+
+#include "gguf.hpp"
+#include "runtime.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::vk {
+
+// One debug-only override of the router's pick: the expert in `slot` of layer `layer` becomes `expert`.  It exists to
+// measure how far one alternative expert selection moves the logits (plan §9, VK4-S4-4), and is empty by default, so
+// the default path never reads it.
+struct Gemma4RouteForce {
+    uint32_t layer = 0;
+    uint32_t slot = 0;     // 0 .. expert_used_count - 1
+    uint32_t expert = 0;
+    int32_t pos = -1;      // -1 = every position; otherwise only that position, which is what isolates one step
+};
+
+struct Gemma4Params {
+    uint32_t ctx = 2048;               // positions the KV caches hold, prompt and generated together
+    int device = -1;                   // the device the caller created (Device::create(device)); for S6's budget
+    uint64_t expert_vram_mib = 0;      // S6: 0 = auto; nothing in S4 reads it
+    bool expert_ram = true;            // S6: preload the experts into host memory; nothing in S4 reads it
+
+    // Diagnostics, all off when empty (plan §9, VK4-S4-4).  `router_dump` writes one line per layer and position with
+    // the router's 128 scaled scores, the eight ids the graph then used (after any force) and their weights;
+    // `logits_dump` writes one record per forward with the position, the token and the softcapped logits as f32;
+    // `force_experts` replaces a router pick before the expert slices are read.  None of them is read by the forward
+    // pass otherwise.
+    std::string router_dump;
+    std::string logits_dump;
+    std::vector<Gemma4RouteForce> force_experts;
+};
+
+// The optional per-expert down-projection scale (`blk.N.ffn_down_exps.scale`): `n` ones when the file has no such
+// tensor, as engine/src/poly/gemma4.cpp:236-244 and the plan's §3 default it, and the file's F32 values when it does.
+// A present tensor of another type or with fewer than `n` values throws std::runtime_error with the reason.
+std::vector<float> load_optional_scale(const gguf::File& file, const std::string& name, size_t n);
+
+class Gemma4Model {
+public:
+    // The counters S5/S6 extend: what loading cost, and how much has been sent to the card since.
+    struct Stats {
+        double load_seconds = 0.0;
+        uint64_t uploads = 0;
+        uint64_t upload_bytes = 0;
+        uint64_t sequences = 0;   // submissions of a layer's, the experts' or the head's graph
+    };
+
+    // Throws std::runtime_error with the reason when the file is not the Gemma 4 variant this port implements.
+    // `device` must outlive the model.
+    static Gemma4Model load(const gguf::File& file, Device& device, const Gemma4Params& params);
+
+    ~Gemma4Model();
+    Gemma4Model(Gemma4Model&&) noexcept;
+    Gemma4Model& operator=(Gemma4Model&&) noexcept;
+    Gemma4Model(const Gemma4Model&) = delete;
+    Gemma4Model& operator=(const Gemma4Model&) = delete;
+
+    // Runs one token at `pos`, leaving the vocabulary's logits (after the soft cap) in `logits()`.
+    void forward(int32_t token, uint32_t pos);
+
+    const Buffer& logits() const;   // vocab floats, softcapped
+    Buffer& logits();               // the same buffer, for the per-token download the runner does
+    uint32_t vocab() const;
+    uint32_t n_embd() const;
+    uint32_t context() const;
+    uint32_t layers() const;
+    uint32_t experts() const;
+    const Stats& stats() const;
+
+private:
+    struct Impl;
+    explicit Gemma4Model(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace strata::vk

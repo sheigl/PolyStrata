@@ -29,7 +29,7 @@ message(STATUS "strata-vulkan: Vulkan ${Vulkan_VERSION}, glslc ${GLSLC}")
 # The .inc is compiled at build time; the .h that includes it is written here, at configure time.
 set(STRATA_VK_SHADERS rms_norm matvec_f32 matvec_bf16 matvec_q8_0 matvec_q5_0 matvec_q4_k matvec_q6_k matvec_nvfp4 attention_rel router_topk
     qkv_prep embed_row embed_q4k silu_mul add mix conv_add situ_mul moe_sum cat_norm gate softcap
-    geglu_mul router_softmax_topk embed_q6k qk_rope attn_gemma4)
+    geglu_mul router_softmax_topk embed_q6k qk_rope attn_gemma4 scale)
 set(STRATA_VK_SHADER_FILES "")
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 foreach(shader ${STRATA_VK_SHADERS})
@@ -46,14 +46,25 @@ foreach(shader ${STRATA_VK_SHADERS})
 endforeach()
 
 add_library(strata_vulkan STATIC src/runtime.cpp src/gguf.cpp src/loop.cpp src/kv_cache.cpp src/tokenizer.cpp
-    src/gemma4_tokenizer.cpp)
+    src/gemma4_tokenizer.cpp src/sampler.cpp)
 target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+# Gemma 4's model module: the weights, the buffers and the one-token graph, over the shaders above.  It is its own
+# library because it compiles the generated shader headers in, the way the runners do.
+add_library(strata_vulkan_gemma4 STATIC src/gemma4_model.cpp ${STRATA_VK_SHADER_FILES})
+target_include_directories(strata_vulkan_gemma4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+target_link_libraries(strata_vulkan_gemma4 PUBLIC strata_vulkan)
 
 # The runner: a prompt in, text out (one token at a time; the graph is the same one the tests check).
 add_executable(strata_vulkan_run tools/run.cpp ${STRATA_VK_SHADER_FILES})
 target_include_directories(strata_vulkan_run PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 target_link_libraries(strata_vulkan_run PRIVATE strata_vulkan)
 target_link_libraries(strata_vulkan PUBLIC Vulkan::Vulkan)
+
+# Gemma 4's runner: prompt in, sampled text out, one token at a time.  --dump-text writes exactly the generated text,
+# so tools/golden_check.py can diff it against llama.cpp byte for byte.
+add_executable(strata_vulkan_gemma4_run tools/gemma4_run.cpp)
+target_link_libraries(strata_vulkan_gemma4_run PRIVATE strata_vulkan_gemma4)
 
 if(STRATA_VULKAN_BUILD_TESTS)
   enable_testing()
@@ -102,6 +113,34 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_gemma4_attention_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_gemma4_attention_test COMMAND strata_vulkan_gemma4_attention_test)
   set_tests_properties(strata_vulkan_gemma4_attention_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # The host sampler (temperature, top-k, top-p, min-p, seed): no device needed, so it always runs.
+  add_executable(strata_vulkan_sampler_test tests/sampler_test.cpp)
+  target_link_libraries(strata_vulkan_sampler_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_sampler_test COMMAND strata_vulkan_sampler_test)
+
+  # The optional ffn_down_exps.scale loader against tiny GGUFs the test writes: present, absent (ones), wrong type.
+  add_executable(strata_vulkan_optional_scale_test tests/optional_scale_test.cpp)
+  target_link_libraries(strata_vulkan_optional_scale_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_optional_scale_test COMMAND strata_vulkan_optional_scale_test)
+
+  # scale.comp: identity at 1, a negative scale, and the bytes past n untouched, on the card.
+  add_executable(strata_vulkan_scale_test tests/scale_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_scale_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_scale_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_scale_test COMMAND strata_vulkan_scale_test)
+  set_tests_properties(strata_vulkan_scale_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # Gemma 4's greedy text against llama.cpp's, byte for byte: tools/golden_check.py runs the runner with --dump-text
+  # and diffs tests/golden/<case>.txt.  It needs the model (STRATA_VK_MODEL) and llama.cpp is only needed to
+  # regenerate the golden files, so without the model it exits 77 and the test is skipped.
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME strata_vulkan_golden_check
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/golden_check.py
+                     --runner $<TARGET_FILE:strata_vulkan_gemma4_run>)
+    set_tests_properties(strata_vulkan_golden_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+  endif()
 
   # Needs a model file, so it is run by hand: --model MODEL.gguf [--tensor NAME] [--device N]
   add_executable(strata_vulkan_real_test tests/gguf_real_test.cpp ${STRATA_VK_SHADER_FILES})
