@@ -398,3 +398,8 @@ process: any single per-layer cache arena larger than N MiB fails as if the driv
    a model-registry line, and an engine package only after that.
 
 Until step 5 nothing changes for an install: the folder is not part of the root engine build.
+
+**[VULKAN_NEXT.md](VULKAN_NEXT.md) is the full implementation handover for everything on this list** and for the
+other deferred items (fp16 KV, overlap, the draft head, chat templates, sharded files, several cards, vision and the
+setup wiring). It describes the present code and hardware limits in detail, gives each item a design, the files to
+touch and the tests that prove it, and lists the traps found while building this port. It needs no other context.
