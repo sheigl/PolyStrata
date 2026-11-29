@@ -7,6 +7,12 @@
 //
 // Every name forwards to strata::gpu, implemented in sycl/src/platform/gpu_runtime.dp.cpp.  Only the names the shared
 // host actually calls are provided; a host file that uses another one fails to compile here, which is the point.
+//
+// Include order matters: sycl/include/sycl_compat goes FIRST, then engine/include, and only then engine/sycl/include.
+// The SYCL tree carries its own strata/kernels/native_mmvq.hpp (152 lines, the ESIMD/DPAS variants the strata engine
+// uses); ahead of the shared one it hides the declarations the poly host was written against (NativeMmvqMany,
+// native_add_rms_norm_q8_1, native_mmvq_mixed_rows*, native_quantize_q8_1_many).  Metal has no strata/kernels
+// directory at all, so it never met this; the poly target resolves it by include order, not by a copy of the header.
 #pragma once
 
 // CUDA's function-space qualifiers say nothing on SYCL: a "kernel" is a SYCL kernel launched by the kernel layer, and
@@ -103,7 +109,8 @@ inline strata::gpu::Error cudaStreamIsCapturing(strata::gpu::Stream, cudaStreamC
 }
 enum cudaStreamCaptureMode { cudaStreamCaptureModeGlobal = 0, cudaStreamCaptureModeThreadLocal = 1, cudaStreamCaptureModeRelaxed = 2 };
 enum cudaDeviceAttr {
-    cudaDevAttrClockRate = 13, cudaDevAttrMultiProcessorCount = 16, cudaDevAttrIntegrated = 18,
+    cudaDevAttrClockRate = 13, cudaDevAttrMemoryClockRate = 14, cudaDevAttrMultiProcessorCount = 16,
+    cudaDevAttrIntegrated = 18, cudaDevAttrGlobalMemoryBusWidth = 37, cudaDevAttrUnifiedAddressing = 73, cudaDevAttrCanUseHostPointerForRegisteredMem = 88,
     cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76
 };
 
@@ -123,7 +130,10 @@ inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int d) {
     switch (a) {
         case cudaDevAttrIntegrated: return strata::gpu::device_integrated(v, d);
         case cudaDevAttrMultiProcessorCount: return strata::gpu::device_sm_count(v, d);
-        case cudaDevAttrClockRate: return strata::gpu::device_clock_khz(v, d);
+        case cudaDevAttrClockRate:
+        case cudaDevAttrMemoryClockRate: return strata::gpu::device_clock_khz(v, d);
+        case cudaDevAttrUnifiedAddressing: if (v) *v = 1; return cudaSuccess;   // every device is in one USM context
+        case cudaDevAttrCanUseHostPointerForRegisteredMem: if (v) *v = 0; return cudaSuccess;   // copies stage through USM host
         case cudaDevAttrComputeCapabilityMajor:
         case cudaDevAttrComputeCapabilityMinor: return strata::gpu::compat_detail::bad();
     }
