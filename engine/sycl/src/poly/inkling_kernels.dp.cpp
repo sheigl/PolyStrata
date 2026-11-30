@@ -18,9 +18,6 @@ namespace {
 }
 
 }  // namespace
-void ink_mix(const InkStates& states, const float* query, int n_query, float* const* out, int n_embd, int rows, void* stream) { unported("ink_mix"); }
-void ink_mix_many(const InkStates& states, const float* const* query, int n_query, float* const* out, int jobs, int n_embd, void* stream, int rows) { unported("ink_mix_many"); }
-void ink_mix_norm(const InkStates& states, const float* query, int n_query, float* const* out, int n_embd, int rows, const float* norm_w, float* norm_out, float eps, void* stream, void* q8, bool ffn) { unported("ink_mix_norm"); }
 void ink_norm_many_q8(const float* const* x, const float* const* w, float* const* y, void* const* q8, int count, int n, float eps, void* stream) { unported("ink_norm_many_q8"); }
 void ink_norm_many_q8_rows(const float* const* x, const float* const* w, float* const* y, void* const* q8, int count, int n, int rows, float eps, void* stream) { unported("ink_norm_many_q8_rows"); }
 void ink_add_norm_q8_rows(float* x, const float* add, const float* w, float* y, void* q8, int n, int rows, float eps, void* stream) { unported("ink_add_norm_q8_rows"); }

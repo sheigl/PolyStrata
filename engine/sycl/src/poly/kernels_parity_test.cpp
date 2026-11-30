@@ -8,11 +8,14 @@
 // magnitudes (sum |w*x|), not against the result: a relative test explodes where a sum nearly cancels, which is not a
 // kernel's fault.  A norm is measured against its result, where the scale is what the test is about.
 #include "strata/gpu/runtime.hpp"
+#include "inkling2_kernels.hpp"
 #include "strata/poly/kernels.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -518,6 +521,72 @@ int main() {
                 worst = std::max(worst, std::fabs(ref[i] - outv[i]) / (std::fabs(ref[i]) + 1e-3));
             check(worst < 5e-3, "attend_batch q8 caches", worst);
         }
+    }
+
+
+    // ---- ink_mix: an RMS norm of each state, the queries' scores, the softmax's weights, the states' sum
+    {
+        const int n_embd = 64, rows = 3, ns = 3, nq = 2;
+        std::vector<float> st[ns], query((size_t) nq * n_embd);
+        for (int s = 0; s < ns; ++s) {
+            st[s].resize((size_t) rows * n_embd);
+            for (auto& v : st[s]) v = ndist(rng);
+        }
+        for (auto& v : query) v = ndist(rng);
+
+        InkStates states;
+        states.n = ns;
+        std::unique_ptr<Dev<float>> dst[ns];
+        for (int s = 0; s < ns; ++s) {
+            dst[s] = std::make_unique<Dev<float>>(st[s].size());
+            dst[s]->in(st[s]);
+            states.p[s] = dst[s]->get();
+        }
+        Dev<float> dq(query.size());
+        dq.in(query);
+
+        std::vector<float> outs[nq];
+        std::unique_ptr<Dev<float>> dout[nq];
+        float* outp[nq];
+        for (int j = 0; j < nq; ++j) {
+            outs[j].assign((size_t) rows * n_embd, -1);
+            dout[j] = std::make_unique<Dev<float>>(outs[j].size());
+            dout[j]->in(outs[j]);
+            outp[j] = dout[j]->get();
+        }
+        ink_mix(states, dq.get(), nq, outp, n_embd, rows, nullptr);
+        double worst = 0;
+        for (int j = 0; j < nq; ++j) {
+            dout[j]->out(outs[j]);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<double> ss(ns, 0.0), sq(ns, 0.0), inv(ns), v(ns);
+                for (int s = 0; s < ns; ++s) {
+                    for (int i = 0; i < n_embd; ++i) {
+                        const double x = st[s][(size_t) r * n_embd + i];
+                        ss[s] += x * x;
+                        sq[s] += x * query[(size_t) j * n_embd + i];
+                    }
+                    inv[s] = 1.0 / std::sqrt(ss[s] / n_embd + 1e-6);
+                    v[s] = sq[s] * inv[s] / std::sqrt((double) n_embd);
+                }
+                const double mx = *std::max_element(v.begin(), v.end());
+                double total = 0;
+                for (int s = 0; s < ns; ++s) {
+                    v[s] = std::exp(v[s] - mx);
+                    total += v[s];
+                }
+                for (int i = 0; i < n_embd; ++i) {
+                    double acc = 0, mag = 0;
+                    for (int s = 0; s < ns; ++s) {
+                        const double term = v[s] / total * inv[s] * st[s][(size_t) r * n_embd + i];
+                        acc += term;
+                        mag += std::fabs(term);
+                    }
+                    worst = std::max(worst, std::fabs(acc - outs[j][(size_t) r * n_embd + i]) / (mag + 1e-6));
+                }
+            }
+        }
+        check(worst < 1e-5, "ink_mix (3 states, 2 queries)", worst);
     }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");
