@@ -2,8 +2,7 @@
 //
 // The poly host reaches these through Mmq and the expert-cache warm path.  None of them is ported yet, so the ones
 // that answer a question answer "not supported" (the host then keeps to its own path, or says what is missing) and the
-// ones that would compute throw, as metal/src/poly/unported.cpp does.  native_q8_1_bytes is arithmetic, not a kernel:
-// it is the size of a q8_1 block row, 32 values to a block of 2 halves (d, s) and 32 int8 codes.
+// ones that would compute throw, as metal/src/poly/unported.cpp does.  native_q8_1_bytes and native_quantize_q8_1 moved to native_q8_1.dp.cpp when that block was ported.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -38,8 +37,6 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 bool native_mmvq_slots(int ggml_type, const MmvqSlots& slots, int count, int n_in, int n_out, void* stream) { unported("native_mmvq_slots"); }
 bool native_mmvq_slots_wide() { return false; }
 bool native_mmvq_supported(int ggml_type) noexcept { (void) ggml_type; return false; }
-void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) { unported("native_quantize_q8_1"); }
-void native_quantize_q8_1_many(const float* const* x, void* const* x_q8_1, int count, int n_in, void* stream) { unported("native_quantize_q8_1_many"); }
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream) { unported("native_swiglu_quantize_q8_1"); }
 
 // the int8 IQ prompt path is CUDA/HIP only: these only set a switch, so leaving it off is the honest answer
@@ -48,8 +45,5 @@ void gemm_iq_i8_allow(int, bool) {}
 
 bool native_mmvq_mixed_fits(const int*, const NativeMmvqMany&, int) { return false; }
 
-std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    return (std::size_t) (n_in / 32) * 34 * (ncols > 0 ? ncols : 1);
-}
 
 }  // namespace strata::kernels

@@ -735,6 +735,7 @@ add_library(strata_poly_sycl_kernels STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attend.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_q8_1.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/unported.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_stubs.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp

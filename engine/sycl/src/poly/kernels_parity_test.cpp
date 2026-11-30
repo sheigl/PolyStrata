@@ -9,6 +9,7 @@
 // kernel's fault.  A norm is measured against its result, where the scale is what the test is about.
 #include "strata/gpu/runtime.hpp"
 #include "inkling2_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
@@ -587,6 +588,56 @@ int main() {
             }
         }
         check(worst < 1e-5, "ink_mix (3 states, 2 queries)", worst);
+    }
+
+
+    // ---- native_quantize_q8_1: 36-byte blocks, the same codes and the same scale as the rule says
+    {
+        const int blocks = 5, n_in = blocks * 32;   // the last block is all zeros (amax 0: every code 0, d 0)
+        std::vector<float> x((size_t) n_in);
+        for (int i = 0; i < n_in - 32; ++i) x[(size_t) i] = ndist(rng) * 3.0f;
+        for (int i = n_in - 32; i < n_in; ++i) x[(size_t) i] = 0.0f;
+
+        check(strata::kernels::native_q8_1_bytes(n_in, 1) == (size_t) blocks * 36, "native_q8_1_bytes is 36 a block");
+
+        const size_t bytes = (size_t) blocks * 36;
+        std::vector<uint8_t> got(bytes, 0xAA);
+        Dev<float> dx(x.size());
+        Dev<uint8_t> dy(bytes);
+        dx.in(x);
+        dy.in(got);
+        strata::kernels::native_quantize_q8_1(dx.get(), dy.get(), n_in, 1, nullptr);
+        dy.out(got);
+
+        bool codes_ok = true, scale_ok = true;
+        double worst_sum = 0;
+        for (int b = 0; b < blocks; ++b) {
+            const float* xs = x.data() + (size_t) b * 32;
+            float amax = 0.0f, sum = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::fabs(xs[i]));
+                sum += xs[i];
+            }
+            const float d = amax / 127.0f;
+            const uint8_t* blk = got.data() + (size_t) b * 36;
+            uint16_t dh, sh;
+            std::memcpy(&dh, blk + 0, 2);
+            std::memcpy(&sh, blk + 2, 2);
+            if (dh != f2h(d)) scale_ok = false;
+            const double ref_s = h2f(f2h(sum));
+            worst_sum = std::max(worst_sum, std::fabs(ref_s - h2f(sh)) / (std::fabs(ref_s) + 1e-3));
+            for (int i = 0; i < 32; ++i) {
+                int want = 0;
+                if (amax != 0.0f) {
+                    const float v = std::round(xs[i] / d);
+                    want = (int) (v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v);
+                }
+                if ((int) (int8_t) blk[4 + i] != want) codes_ok = false;
+            }
+        }
+        check(codes_ok, "native_quantize_q8_1 codes");
+        check(scale_ok, "native_quantize_q8_1 scale (d)");
+        check(worst_sum < 2e-3, "native_quantize_q8_1 block sum (s)", worst_sum);
     }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");
