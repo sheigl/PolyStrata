@@ -733,6 +733,7 @@ set(_poly_sycl_includes
 add_library(strata_poly_sycl_kernels STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/gpu_runtime.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attend.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/unported.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_stubs.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp

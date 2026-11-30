@@ -64,6 +64,44 @@ float bf16_round(float v) {
     return o;
 }
 
+
+namespace {
+
+/// float -> half and back, so the test's caches hold exactly what the kernel reads
+uint16_t f2h(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
+    int exp = (int) ((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) return sign;
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
+    uint32_t m = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1))) {
+        if (++m == 0x400u) {
+            m = 0;
+            if (++exp >= 31) return (uint16_t) (sign | 0x7C00u);
+        }
+    }
+    return (uint16_t) (sign | (uint16_t) (exp << 10) | (uint16_t) m);
+}
+
+float h2f(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t expo = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (expo == 0) bits = sign;
+    else if (expo == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((expo + 112) << 23) | (mant << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+}  // namespace
+
 }  // namespace
 
 int main() {
@@ -282,6 +320,204 @@ int main() {
         check(ids_ok, "route_rows ids (gate 0, softmax)");
         // the running sum makes each weight's reference move with j; the first j is exact, the last divides the most
         check(worst_w < 2e-5, "route_rows weights (gate 0, softmax)", worst_w);
+    }
+
+
+    // ---- attend_batch: causal, then a window with a ring, then q8 caches, then a sink and ml_out
+    {
+        const float scale = 0.35f;
+        auto ref_attend = [&](const std::vector<float>& qv, const std::vector<uint16_t>& kc,
+                              const std::vector<uint16_t>& vc, const std::vector<int8_t>* kcodes,
+                              const std::vector<float>* kscales, const std::vector<int8_t>* vcodes,
+                              const std::vector<float>* vscales, int64_t pos, int rows, int dim, int n_head,
+                              int kv_heads, int window, int ring, const std::vector<float>* sinks,
+                              std::vector<float>& outv, std::vector<float>* ml) {
+            const int per = n_head / kv_heads, width = kv_heads * dim;
+            for (int r = 0; r < rows; ++r) {
+                const int64_t p = pos + r;
+                const int64_t lo = window > 0 && p >= window ? p - window + 1 : 0;
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / per;
+                    double mx = sinks ? (*sinks)[(size_t) h] : -1e300;
+                    std::vector<double> s_(64 * 1024);
+                    for (int64_t j = lo; j <= p; ++j) {
+                        const int64_t row = ring > 0 ? j % ring : j;
+                        double dot = 0;
+                        for (int i = 0; i < dim; ++i) {
+                            const size_t at = (size_t) kvh * dim + i;
+                            const float kv = kcodes ? (float) (*kcodes)[(size_t) row * width + at] *
+                                                          (*kscales)[((size_t) row * width + at) / 32]
+                                                    : h2f(kc[(size_t) row * width + at]);
+                            dot += (double) qv[((size_t) r * n_head + h) * dim + i] * kv;
+                        }
+                        mx = std::max(mx, dot * scale);
+                    }
+                    double sum = sinks ? std::exp((*sinks)[(size_t) h] - mx) : 0.0;
+                    double acc[64] = {0};
+                    for (int64_t j = lo; j <= p; ++j) {
+                        const int64_t row = ring > 0 ? j % ring : j;
+                        double dot = 0;
+                        for (int i = 0; i < dim; ++i) {
+                            const size_t at = (size_t) kvh * dim + i;
+                            const float kv = kcodes ? (float) (*kcodes)[(size_t) row * width + at] *
+                                                          (*kscales)[((size_t) row * width + at) / 32]
+                                                    : h2f(kc[(size_t) row * width + at]);
+                            dot += (double) qv[((size_t) r * n_head + h) * dim + i] * kv;
+                        }
+                        const double w = std::exp(dot * scale - mx);
+                        sum += w;
+                        for (int i = 0; i < dim; ++i) {
+                            const size_t at = (size_t) kvh * dim + i;
+                            const float vv = vcodes ? (float) (*vcodes)[(size_t) row * width + at] *
+                                                          (*vscales)[((size_t) row * width + at) / 32]
+                                                    : h2f(vc[(size_t) row * width + at]);
+                            acc[i] += w * (double) vv;
+                        }
+                    }
+                    for (int i = 0; i < dim; ++i) outv[((size_t) r * n_head + h) * dim + i] = (float) (acc[i] / sum);
+                    if (ml) {
+                        (*ml)[((size_t) r * n_head + h) * 2 + 0] = (float) mx;
+                        (*ml)[((size_t) r * n_head + h) * 2 + 1] = (float) sum;
+                    }
+                }
+            }
+        };
+
+        // A: fp16 cache, causal from position 0
+        {
+            const int dim = 8, n_head = 4, kv_heads = 2, rows = 3, maxrow = 8;
+            const int width = kv_heads * dim;
+            std::vector<float> qv((size_t) rows * n_head * dim);
+            for (auto& v : qv) v = ndist(rng);
+            std::vector<uint16_t> kc((size_t) maxrow * width), vc((size_t) maxrow * width);
+            for (auto& v : kc) v = f2h(ndist(rng));
+            for (auto& v : vc) v = f2h(ndist(rng));
+            std::vector<float> outv((size_t) rows * n_head * dim, -1), ref(outv.size());
+            Dev<float> dq(qv.size()), dout(outv.size());
+            Dev<uint16_t> dk(kc.size()), dv(vc.size());
+            dq.in(qv);
+            dk.in(kc);
+            dv.in(vc);
+            dout.in(outv);
+            attend_batch(nullptr, dq.get(), dk.get(), dv.get(), 0, rows, nullptr, 0, nullptr, dout.get(), dim, n_head,
+                         kv_heads, scale, nullptr, 0, 0, false, {}, {}, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+            dout.out(outv);
+            ref_attend(qv, kc, vc, nullptr, nullptr, nullptr, nullptr, 0, rows, dim, n_head, kv_heads, 0, 0, nullptr, ref, nullptr);
+            double worst = 0;
+            for (size_t i = 0; i < outv.size(); ++i)
+                worst = std::max(worst, std::fabs(ref[i] - outv[i]) / (std::fabs(ref[i]) + 1e-3));
+            check(worst < 5e-3, "attend_batch fp16 causal (rows=3)", worst);
+        }
+
+        // B: a window and a ring, from position 5
+        {
+            const int dim = 8, n_head = 4, kv_heads = 2, rows = 2, maxrow = 8;
+            const int width = kv_heads * dim;
+            std::vector<float> qv((size_t) rows * n_head * dim);
+            for (auto& v : qv) v = ndist(rng);
+            std::vector<uint16_t> kc((size_t) maxrow * width), vc((size_t) maxrow * width);
+            for (auto& v : kc) v = f2h(ndist(rng));
+            for (auto& v : vc) v = f2h(ndist(rng));
+            std::vector<float> outv((size_t) rows * n_head * dim, -1), ref(outv.size());
+            Dev<float> dq(qv.size()), dout(outv.size());
+            Dev<uint16_t> dk(kc.size()), dv(vc.size());
+            dq.in(qv);
+            dk.in(kc);
+            dv.in(vc);
+            dout.in(outv);
+            attend_batch(nullptr, dq.get(), dk.get(), dv.get(), 5, rows, nullptr, 0, nullptr, dout.get(), dim, n_head,
+                         kv_heads, scale, nullptr, 3, 8, false, {}, {}, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+            dout.out(outv);
+            ref_attend(qv, kc, vc, nullptr, nullptr, nullptr, nullptr, 5, rows, dim, n_head, kv_heads, 3, 8, nullptr, ref, nullptr);
+            double worst = 0;
+            for (size_t i = 0; i < outv.size(); ++i)
+                worst = std::max(worst, std::fabs(ref[i] - outv[i]) / (std::fabs(ref[i]) + 1e-3));
+            check(worst < 5e-3, "attend_batch window=3 ring=8 (pos=5)", worst);
+        }
+
+        // C: a sink joins the denominator, and ml_out carries (max, sum)
+        {
+            const int dim = 8, n_head = 4, kv_heads = 2, rows = 2, maxrow = 4;
+            const int width = kv_heads * dim;
+            std::vector<float> qv((size_t) rows * n_head * dim), sinks(n_head);
+            for (auto& v : qv) v = ndist(rng);
+            for (auto& v : sinks) v = ndist(rng);
+            std::vector<uint16_t> kc((size_t) maxrow * width), vc((size_t) maxrow * width);
+            for (auto& v : kc) v = f2h(ndist(rng));
+            for (auto& v : vc) v = f2h(ndist(rng));
+            std::vector<float> outv((size_t) rows * n_head * dim, -1), mlo((size_t) rows * n_head * 2, -1);
+            std::vector<float> ref(outv.size()), refml(mlo.size());
+            Dev<float> dq(qv.size()), dsink(sinks.size()), dout(outv.size()), dml(mlo.size());
+            Dev<uint16_t> dk(kc.size()), dv(vc.size());
+            dq.in(qv);
+            dsink.in(sinks);
+            dk.in(kc);
+            dv.in(vc);
+            dout.in(outv);
+            dml.in(mlo);
+            attend_batch(nullptr, dq.get(), dk.get(), dv.get(), 0, rows, nullptr, 0, nullptr, dout.get(), dim, n_head,
+                         kv_heads, scale, nullptr, 0, 0, false, {}, {}, nullptr, nullptr, 0, dsink.get(), dml.get(),
+                         nullptr);
+            dout.out(outv);
+            dml.out(mlo);
+            ref_attend(qv, kc, vc, nullptr, nullptr, nullptr, nullptr, 0, rows, dim, n_head, kv_heads, 0, 0, &sinks, ref, &refml);
+            double worst = 0, worst_ml = 0;
+            for (size_t i = 0; i < outv.size(); ++i)
+                worst = std::max(worst, std::fabs(ref[i] - outv[i]) / (std::fabs(ref[i]) + 1e-3));
+            for (size_t i = 0; i < mlo.size(); ++i)
+                worst_ml = std::max(worst_ml, std::fabs(refml[i] - mlo[i]) / (std::fabs(refml[i]) + 1e-3));
+            check(worst < 5e-3, "attend_batch sink (softmax denominator)", worst);
+            check(worst_ml < 5e-3, "attend_batch ml_out (max, sum)", worst_ml);
+        }
+
+        // D: q8 caches: a code times its block's scale, as Q8_0 stores them
+        {
+            const int dim = 32, n_head = 2, kv_heads = 1, rows = 2, maxrow = 3;
+            const int width = kv_heads * dim;
+            std::vector<float> qv((size_t) rows * n_head * dim);
+            for (auto& v : qv) v = ndist(rng);
+            std::vector<int8_t> kcodes((size_t) maxrow * width), vcodes((size_t) maxrow * width);
+            std::vector<float> kscales((size_t) maxrow * (width / 32)), vscales((size_t) maxrow * (width / 32));
+            for (auto& v : kcodes) v = (int8_t) std::lround(ndist(rng) * 40.0f);
+            for (auto& v : vcodes) v = (int8_t) std::lround(ndist(rng) * 40.0f);
+            for (auto& v : kscales) v = 0.01f + std::fabs(ndist(rng)) * 0.01f;
+            for (auto& v : vscales) v = 0.01f + std::fabs(ndist(rng)) * 0.01f;
+            std::vector<uint16_t> dummy(1, 0), vdummy(1, 0);
+            std::vector<float> outv((size_t) rows * n_head * dim, -1), ref(outv.size());
+            Dev<float> dq(qv.size()), dks(kscales.size()), dvs(vscales.size()), dout(outv.size());
+            Dev<int8_t> dkc(kcodes.size()), dvc(vcodes.size());
+            Dev<uint16_t> dd(dummy.size()), dv2(vdummy.size());
+            dq.in(qv);
+            dkc.in(kcodes);
+            dks.in(kscales);
+            dvc.in(vcodes);
+            dvs.in(vscales);
+            dd.in(dummy);
+            dv2.in(vdummy);
+            dout.in(outv);
+            Kvq8 kq8{dkc.get(), nullptr, (size_t) width, 0};
+            Kvq8 vq8{dvc.get(), nullptr, (size_t) width, 0};
+            std::vector<uint16_t> kh(kscales.size()), vh(vscales.size());
+            for (size_t i = 0; i < kscales.size(); ++i) kh[i] = f2h(kscales[i]);
+            for (size_t i = 0; i < vscales.size(); ++i) vh[i] = f2h(vscales[i]);
+            Dev<uint16_t> dkh(kh.size()), dvh(vh.size());
+            dkh.in(kh);
+            dvh.in(vh);
+            kq8.scales = dkh.get();
+            vq8.scales = dvh.get();
+            attend_batch(nullptr, dq.get(), dd.get(), dv2.get(), 0, rows, nullptr, 0, nullptr, dout.get(), dim, n_head,
+                         kv_heads, scale, nullptr, 0, 0, false, kq8, vq8, nullptr, nullptr, 0, nullptr, nullptr, nullptr);
+            dout.out(outv);
+            std::vector<float> ksf(kscales.size()), vsf(vscales.size());
+            for (size_t i = 0; i < kscales.size(); ++i) ksf[i] = h2f(kh[i]);
+            for (size_t i = 0; i < vscales.size(); ++i) vsf[i] = h2f(vh[i]);
+            ref_attend(qv, std::vector<uint16_t>(1, 0), std::vector<uint16_t>(1, 0), &kcodes, &ksf, &vcodes, &vsf, 0, rows, dim,
+                       n_head, kv_heads, 0, 0, nullptr, ref, nullptr);
+            double worst = 0;
+            for (size_t i = 0; i < outv.size(); ++i)
+                worst = std::max(worst, std::fabs(ref[i] - outv[i]) / (std::fabs(ref[i]) + 1e-3));
+            check(worst < 5e-3, "attend_batch q8 caches", worst);
+        }
     }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");
