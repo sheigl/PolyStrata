@@ -691,17 +691,15 @@ int main() {
                     ss += v * v;
                 }
                 const double scale = 1.0 / std::sqrt(ss / n + eps);
-                std::vector<float> yr(n);
                 for (int i = 0; i < n; ++i) {
                     const double ref = x[c][(size_t) r * n + i] * scale * w[c][i];
                     worst_y = std::max(worst_y, std::fabs(ref - y[c][(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
-                    yr[i] = (float) ref;
                 }
                 for (int b = 0; b < n / 32; ++b) {
                     float amax = 0.0f, sum = 0.0f;
                     for (int i = 0; i < 32; ++i) {
-                        amax = std::max(amax, std::fabs(yr[(size_t) b * 32 + i]));
-                        sum += yr[(size_t) b * 32 + i];
+                        amax = std::max(amax, std::fabs(y[c][(size_t) r * n + b * 32 + i]));
+                        sum += y[c][(size_t) r * n + b * 32 + i];
                     }
                     const float d = amax / 127.0f;
                     const uint8_t* blk = q[c].data() + ((size_t) r * (n / 32) + b) * 36;
@@ -711,7 +709,7 @@ int main() {
                     for (int i = 0; i < 32; ++i) {
                         int want = 0;
                         if (amax != 0.0f) {
-                            const float v = std::round(yr[(size_t) b * 32 + i] / d);
+                            const float v = std::round(y[c][(size_t) r * n + b * 32 + i] / d);
                             want = (int) (v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v);
                         }
                         if ((int) (int8_t) blk[4 + i] != want) q8_ok = false;
@@ -721,6 +719,102 @@ int main() {
         }
         check(worst_y < 2e-6, "ink_norm_many_q8_rows norm (2 inputs, 2 rows)", worst_y);
         check(q8_ok, "ink_norm_many_q8_rows q8_1 blocks");
+    }
+
+
+    // ---- ink_cat_norm: two states side by side, each over its own RMS norm
+    {
+        const int n = 64, rows = 2;
+        std::vector<float> a((size_t) rows * n), b((size_t) rows * n);
+        for (auto& v : a) v = ndist(rng);
+        for (auto& v : b) v = ndist(rng);
+        std::vector<float> out((size_t) rows * 2 * n, -1);
+        Dev<float> da(a.size()), db(b.size()), dout(out.size());
+        da.in(a);
+        db.in(b);
+        dout.in(out);
+        ink_cat_norm(da.get(), db.get(), dout.get(), n, rows, nullptr);
+        dout.out(out);
+        double worst = 0;
+        for (int r = 0; r < rows; ++r) {
+            double sa = 0, sb = 0;
+            for (int i = 0; i < n; ++i) {
+                sa += (double) a[(size_t) r * n + i] * a[(size_t) r * n + i];
+                sb += (double) b[(size_t) r * n + i] * b[(size_t) r * n + i];
+            }
+            const double ia = 1.0 / std::sqrt(sa / n + 1e-6), ib = 1.0 / std::sqrt(sb / n + 1e-6);
+            for (int i = 0; i < n; ++i) {
+                const double ra = a[(size_t) r * n + i] * ia;
+                const double rb = b[(size_t) r * n + i] * ib;
+                worst = std::max(worst, std::fabs(ra - out[(size_t) r * 2 * n + i]) / (std::fabs(ra) + 1e-3));
+                worst = std::max(worst, std::fabs(rb - out[(size_t) r * 2 * n + n + i]) / (std::fabs(rb) + 1e-3));
+            }
+        }
+        check(worst < 2e-6, "ink_cat_norm (2 rows, n=64)", worst);
+    }
+
+    // ---- ink_gate_norm_q8_rows: the gated pair, its norm, and that norm's q8_1 blocks
+    {
+        const int n = 96, rows = 3;   // 96 = 3 blocks of 32
+        const float eps = 1e-6f;
+        std::vector<float> cur((size_t) rows * n), msg((size_t) rows * n), gain((size_t) rows * n),
+            forget((size_t) rows * n), w(n);
+        for (auto& v : cur) v = ndist(rng);
+        for (auto& v : msg) v = ndist(rng);
+        for (auto& v : gain) v = ndist(rng);
+        for (auto& v : forget) v = ndist(rng);
+        for (auto& v : w) v = 0.5f + std::fabs(ndist(rng));
+        std::vector<float> out((size_t) rows * n, -1), y((size_t) rows * n, -1);
+        std::vector<uint8_t> q((size_t) rows * (n / 32) * 36, 0xAA);
+        Dev<float> dc(cur.size()), dm(msg.size()), dg(gain.size()), df(forget.size()), dw(w.size()),
+            dout(out.size()), dy(y.size());
+        Dev<uint8_t> dq(q.size());
+        dc.in(cur); dm.in(msg); dg.in(gain); df.in(forget); dw.in(w);
+        dout.in(out); dy.in(y); dq.in(q);
+        ink_gate_norm_q8_rows(dc.get(), dm.get(), dg.get(), df.get(), dout.get(), dw.get(), dy.get(), dq.get(), n, rows,
+                              eps, nullptr);
+        dout.out(out); dy.out(y); dq.out(q);
+        double worst_gate = 0, worst_norm = 0;
+        bool q8_ok = true;
+        for (int r = 0; r < rows; ++r) {
+            std::vector<float> o(n);
+            for (int i = 0; i < n; ++i) {
+                const double c = cur[(size_t) r * n + i];
+                const double ref = c - std::tanh((double) forget[(size_t) r * n + i]) * c +
+                                   std::tanh((double) gain[(size_t) r * n + i]) * msg[(size_t) r * n + i];
+                worst_gate = std::max(worst_gate, std::fabs(ref - out[(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
+                o[i] = (float) ref;
+            }
+            double ss = 0;
+            for (int i = 0; i < n; ++i) ss += (double) o[i] * o[i];
+            const double scale = 1.0 / std::sqrt(ss / n + eps);
+            for (int i = 0; i < n; ++i) {
+                const double ref = o[i] * scale * w[i];
+                worst_norm = std::max(worst_norm, std::fabs(ref - y[(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
+            }
+            // the blocks are quantized from the kernel's own float output: a reference recomputed in double
+            // differs in the last bit and would flip a code that sits on a rounding boundary
+            for (int b = 0; b < n / 32; ++b) {
+                float amax = 0.0f;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(y[(size_t) r * n + b * 32 + i]));
+                const float d = amax / 127.0f;
+                const uint8_t* blk = q.data() + ((size_t) r * (n / 32) + b) * 36;
+                uint16_t dh;
+                std::memcpy(&dh, blk + 0, 2);
+                if (dh != f2h(d)) q8_ok = false;
+                for (int i = 0; i < 32; ++i) {
+                    int want = 0;
+                    if (amax != 0.0f) {
+                        const float v = std::round(y[(size_t) r * n + b * 32 + i] / d);
+                        want = (int) (v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v);
+                    }
+                    if ((int) (int8_t) blk[4 + i] != want) q8_ok = false;
+                }
+            }
+        }
+        check(worst_gate < 2e-6, "ink_gate_norm_q8 gated pair", worst_gate);
+        check(worst_norm < 2e-6, "ink_gate_norm_q8 norm", worst_norm);
+        check(q8_ok, "ink_gate_norm_q8 q8_1 blocks");
     }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");

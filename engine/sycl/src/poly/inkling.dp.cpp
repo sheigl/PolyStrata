@@ -197,4 +197,105 @@ void ink_norm_many_q8(const float* const* x, const float* const* w, float* const
     ink_norm_many_q8_rows(x, w, y, q8, count, n, 1, eps, stream);
 }
 
+
+// ---- ink_cat_norm: two states side by side, each over its own RMS norm
+//
+// ink_cat_norm_kernel: out[0 .. n) = cur / sqrt(mean(cur^2) + 1e-6), out[n .. 2n) = msg / sqrt(mean(msg^2) + 1e-6).
+// The output row is 2 * n_embd wide.
+void ink_cat_norm_set(const float* const* cur, const float* const* msg, float* const* out, int count, int n_embd,
+                      int rows, void* stream) {
+    if (count < 1 || count > 3) throw std::invalid_argument("ink_cat_norm_set: 1 to 3 pairs");
+    if (rows <= 0) return;
+    Ptrs3 p;
+    for (int j = 0; j < count; ++j) {
+        p.x[j] = cur[j];
+        p.w[j] = msg[j];
+        p.y[j] = out[j];
+    }
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::nd_range<1>((size_t) rows * (size_t) count * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int flat = (int) (it.get_global_id(0) / 32);
+        const int c = flat % count, row = flat / count;
+        const float* cr = p.x[c] + (size_t) row * (size_t) n_embd;
+        const float* mr = p.w[c] + (size_t) row * (size_t) n_embd;
+        float* o = p.y[c] + 2 * (size_t) row * (size_t) n_embd;
+        float a = 0.0f, b = 0.0f;
+        for (int i = lane; i < n_embd; i += 32) {
+            a += cr[i] * cr[i];
+            b += mr[i] * mr[i];
+        }
+        a = sycl::reduce_over_group(sg, a, sycl::plus<float>());
+        b = sycl::reduce_over_group(sg, b, sycl::plus<float>());
+        const float ia = 1.0f / sycl::sqrt(a / (float) n_embd + 1e-6f);
+        const float ib = 1.0f / sycl::sqrt(b / (float) n_embd + 1e-6f);
+        for (int i = lane; i < n_embd; i += 32) {
+            o[i] = cr[i] * ia;
+            o[n_embd + i] = mr[i] * ib;
+        }
+    });
+}
+
+void ink_cat_norm(const float* cur, const float* msg, float* out, int n_embd, int rows, void* stream) {
+    ink_cat_norm_set(&cur, &msg, &out, 1, n_embd, rows, stream);
+}
+
+// ---- ink_gate_norm_q8: the gated pair, then add_rms_norm_q8_1's norm of it
+//
+// ink_gate_norm_q8_kernel: out[i] = c - tanh(forget[i]) * c + tanh(gain[i]) * msg[i] with c = cur[i]; then the norm of
+// out into y (weight w) and into q8_1 blocks, exactly as ink_norm_many_q8_rows does it.
+void ink_gate_norm_q8_rows(const float* cur, const float* msg, const float* gain, const float* forget, float* out,
+                           const float* w, float* y, void* q8, int n, int rows, float eps, void* stream) {
+    if (n % 32 != 0) throw std::invalid_argument("ink_gate_norm_q8: n must be a multiple of 32");
+    if (rows <= 0) return;
+    const int blocks = n / 32;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int row = (int) (it.get_global_id(0) / 32);
+        const size_t roff = (size_t) row * (size_t) n;
+        const float* cr = cur + roff;
+        const float* mr = msg + roff;
+        const float* gr = gain + roff;
+        const float* fr = forget + roff;
+        float* orow = out + roff;
+        float* yr = y + roff;
+        uint8_t* qr = static_cast<uint8_t*>(q8) + (size_t) row * (size_t) blocks * kQ8BlockBytes;
+
+        float ss = 0.0f;
+        for (int i = lane; i < n; i += 32) {
+            const float c = cr[i];
+            const float v = c - sycl::tanh(fr[i]) * c + sycl::tanh(gr[i]) * mr[i];
+            orow[i] = v;
+            ss += v * v;
+        }
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const float scale = 1.0f / sycl::sqrt(ss / (float) n + eps);
+
+        for (int b = 0; b < blocks; ++b) {
+            const int i = b * 32 + lane;
+            const float yy = w ? orow[i] * scale * w[i] : orow[i] * scale;
+            yr[i] = yy;
+            const float amax = sycl::reduce_over_group(sg, sycl::fabs(yy), sycl::maximum<float>());
+            const float sum = sycl::reduce_over_group(sg, yy, sycl::plus<float>());
+            const float d = finite_half(amax / 127.0f);
+            int8_t code = 0;
+            if (amax != 0.0f) {
+                const float t = sycl::round(yy / d);
+                code = (int8_t) (t > 127.0f ? 127.0f : t < -127.0f ? -127.0f : t);
+            }
+            uint8_t* blk = qr + (size_t) b * kQ8BlockBytes;
+            blk[4 + lane] = (uint8_t) code;
+            if (lane == 0) put_ds(blk, d, sum);
+        }
+    });
+}
+
+void ink_gate_norm_q8(const float* cur, const float* msg, const float* gain, const float* forget, float* out,
+                      const float* w, float* y, void* q8, int n, float eps, void* stream) {
+    ink_gate_norm_q8_rows(cur, msg, gain, forget, out, w, y, q8, n, 1, eps, stream);
+}
+
 }  // namespace strata::poly

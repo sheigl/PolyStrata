@@ -20,10 +20,6 @@ namespace {
 }  // namespace
 void ink_add_norm_q8_rows(float* x, const float* add, const float* w, float* y, void* q8, int n, int rows, float eps, void* stream) { unported("ink_add_norm_q8_rows"); }
 void ink_control3_gate_rows(const float* const* cur, const float* const* msg, const float* const* ch, const void* const* gain_w, const void* const* forget_w, float* const* out, int n, int rank, int rows, void* stream, int count, bool bf16) { unported("ink_control3_gate_rows"); }
-void ink_gate_norm_q8_rows(const float* cur, const float* msg, const float* gain, const float* forget, float* out, const float* w, float* y, void* q8, int n, int rows, float eps, void* stream) { unported("ink_gate_norm_q8_rows"); }
-void ink_gate_norm_q8(const float* cur, const float* msg, const float* gain, const float* forget, float* out, const float* w, float* y, void* q8, int n, float eps, void* stream) { unported("ink_gate_norm_q8"); }
-void ink_cat_norm(const float* cur, const float* msg, float* out, int n_embd, int rows, void* stream) { unported("ink_cat_norm"); }
-void ink_cat_norm_set(const float* const* cur, const float* const* msg, float* const* out, int count, int n_embd, int rows, void* stream) { unported("ink_cat_norm_set"); }
 bool ink_ctrl_down(const float* const* cur, const float* const* msg, const void* const* down, float* const* ch, int count, int n_embd, int rank, int rows, void* stream, bool bf16) { unported("ink_ctrl_down"); }
 void ink_set_fast_ctrl(bool on) { unported("ink_set_fast_ctrl"); }
 void ink_control3_gate(const float* const* cur, const float* const* msg, const float* const* ch, const void* const* gain_w, const void* const* forget_w, float* const* out, int n, int rank, void* stream, int count, bool bf16) { unported("ink_control3_gate"); }
