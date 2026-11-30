@@ -28,9 +28,12 @@ message(STATUS "strata-vulkan: Vulkan ${Vulkan_VERSION}, glslc ${GLSLC}")
 
 # Each shader becomes a header in the build folder: a named uint32_t array whose body is glslc's -mfmt=c output.
 # The .inc is compiled at build time; the .h that includes it is written here, at configure time.
-set(STRATA_VK_SHADERS rms_norm matvec_f32 matvec_bf16 matvec_q8_0 matvec_q5_0 matvec_q4_k matvec_q6_k matvec_nvfp4 attention_rel router_topk
+set(STRATA_VK_SHADERS rms_norm q_rope matvec_f32 matvec_bf16 matvec_q8_0 matvec_q5_0 matvec_q4_0 matvec_q4_k matvec_q6_k matvec_nvfp4 attention_rel router_topk
     qkv_prep embed_row embed_q4k silu_mul add mix conv_add situ_mul moe_sum cat_norm gate softcap
-    geglu_mul router_softmax_topk embed_q6k qk_rope attn_gemma4 scale)
+    geglu_mul router_softmax_topk embed_q6k qk_rope attn_gemma4 scale
+    gemm_f32 gemm_q8_0 gemm_q5_0 gemm_q4_k gemm_q6_k embed_q6k_rows qk_rope_batch attn_gemma4_batch
+    router_softmax_topk_rows gather_rows scatter_rows geglu_mul_rows moe_sum_rows attn_batch
+    qk_rope_fp16 qk_rope_batch_fp16 attn_gemma4_fp16 attn_gemma4_batch_fp16 attn_batch_fp16)
 set(STRATA_VK_SHADER_FILES "")
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 foreach(shader ${STRATA_VK_SHADERS})
@@ -47,12 +50,12 @@ foreach(shader ${STRATA_VK_SHADERS})
 endforeach()
 
 add_library(strata_vulkan STATIC src/runtime.cpp src/gguf.cpp src/loop.cpp src/kv_cache.cpp src/tokenizer.cpp
-    src/gemma4_tokenizer.cpp src/sampler.cpp src/expert_cache.cpp)
+    src/gemma4_tokenizer.cpp src/gemma4_chat.cpp src/sampler.cpp src/expert_cache.cpp src/moe_rows.cpp)
 target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Gemma 4's model module: the weights, the buffers and the one-token graph, over the shaders above.  It is its own
 # library because it compiles the generated shader headers in, the way the runners do.
-add_library(strata_vulkan_gemma4 STATIC src/gemma4_model.cpp ${STRATA_VK_SHADER_FILES})
+add_library(strata_vulkan_gemma4 STATIC src/gemma4_model.cpp src/gemma4_draft.cpp ${STRATA_VK_SHADER_FILES})
 target_include_directories(strata_vulkan_gemma4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 target_link_libraries(strata_vulkan_gemma4 PUBLIC strata_vulkan)
 
@@ -126,6 +129,32 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_expert_cache_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_expert_cache_test COMMAND strata_vulkan_expert_cache_test)
 
+  # W5's chat formatter (src/gemma4_chat.cpp) against the strings llama.cpp's own template renderer produced, byte for
+  # byte (tests/golden/chat_*.txt; tools/chat_golden.py records the reference command).  The formatter, the
+  # generation-prompt-off shape, the interactive append and the ctx rule are host-only; with STRATA_VK_MODEL set the
+  # test also compares encode(golden) with llama-tokenize's ids (tests/golden/chat_ids.txt) and checks the marker ids.
+  add_executable(strata_vulkan_gemma4_chat_test tests/gemma4_chat_test.cpp)
+  target_compile_definitions(strata_vulkan_gemma4_chat_test PRIVATE
+      STRATA_VK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(strata_vulkan_gemma4_chat_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_gemma4_chat_test COMMAND strata_vulkan_gemma4_chat_test)
+  set_tests_properties(strata_vulkan_gemma4_chat_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # W4a: the Q4_0 matvec (matvec_q4_0.comp) against a host dequantizer written from the format's formula, over a
+  # synthetic sweep and the real draft tensors, and the gemma4-assistant draft loader (src/gemma4_draft.cpp) against
+  # the real 49-tensor file and its refusals.  Needs STRATA_VK_DRAFT and a device; without either it skips with 77.
+  add_executable(strata_vulkan_gemma4_draft_test tests/gemma4_draft_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_draft_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_draft_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_gemma4_draft_test COMMAND strata_vulkan_gemma4_draft_test)
+  set_tests_properties(strata_vulkan_gemma4_draft_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # W1 Milestone 2's compact-row plan (src/moe_rows.cpp): bounds, tok, place, the distinct expert list and the
+  # refusals, with duplicates and with every expert distinct.  Host-only, so it always runs.
+  add_executable(strata_vulkan_moe_rows_test tests/moe_rows_test.cpp)
+  target_link_libraries(strata_vulkan_moe_rows_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_moe_rows_test COMMAND strata_vulkan_moe_rows_test)
+
   # The optional ffn_down_exps.scale loader against tiny GGUFs the test writes: present, absent (ones), wrong type.
   add_executable(strata_vulkan_optional_scale_test tests/optional_scale_test.cpp)
   target_link_libraries(strata_vulkan_optional_scale_test PRIVATE strata_vulkan_gemma4)
@@ -147,6 +176,19 @@ if(STRATA_VULKAN_BUILD_TESTS)
   add_test(NAME strata_vulkan_gemma4_transfer_test COMMAND strata_vulkan_gemma4_transfer_test)
   set_tests_properties(strata_vulkan_gemma4_transfer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+  # W1's batched prefill: the grouped GEMMs against CPU references of the file formats, the offset-aware rope, the
+  # ring-separated attention (full-layer causality, SWA causality, a batch across the ring's wrap), the embedding and
+  # router rows, and Milestone 2's gather/scatter/GeGLU-run/weighted-sum shaders; then, when STRATA_VK_MODEL is set,
+  # one prompt at 1, 31, 32, 33, 64 and 200 tokens through the serial path and the batched path, and the 200-token
+  # prompt as one 256-row chunk.  Three models are loaded in turn, so each configuration runs the code its name says;
+  # the ids they generate are compared, never raw logits (the golden rule, docs/VULKAN_NEXT.md §0.3), and the grouped
+  # MoE's counters and cache view are checked on a fresh and on a warm cache.
+  add_executable(strata_vulkan_gemma4_batch_test tests/gemma4_batch_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_batch_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_batch_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_gemma4_batch_test COMMAND strata_vulkan_gemma4_batch_test)
+  set_tests_properties(strata_vulkan_gemma4_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
   # Gemma 4's greedy text against llama.cpp's, byte for byte: tools/golden_check.py runs the runner with --dump-text
   # and diffs tests/golden/<case>.txt.  It needs the model (STRATA_VK_MODEL) and llama.cpp is only needed to
   # regenerate the golden files, so without the model it exits 77 and the test is skipped.
@@ -156,6 +198,13 @@ if(STRATA_VULKAN_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/golden_check.py
                      --runner $<TARGET_FILE:strata_vulkan_gemma4_run>)
     set_tests_properties(strata_vulkan_golden_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+
+    # W4b-2: a stop picked inside a speculative window must not forward the post-stop draft row.  It needs both the
+    # target and the draft (STRATA_VK_MODEL/STRATA_VK_DRAFT) and skips 77 without them.
+    add_test(NAME strata_vulkan_spec_stop_check
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/spec_stop_check.py
+                     --runner $<TARGET_FILE:strata_vulkan_gemma4_run>)
+    set_tests_properties(strata_vulkan_spec_stop_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
   endif()
 
   # Needs a model file, so it is run by hand: --model MODEL.gguf [--tensor NAME] [--device N]

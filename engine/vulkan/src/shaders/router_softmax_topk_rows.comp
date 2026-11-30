@@ -1,0 +1,86 @@
+// router_softmax_topk_rows.comp - router_softmax_topk.comp for a batch: one workgroup per token's row of router scores.
+//
+// The arithmetic, the operation order, the tie rule, the true -infinity neutral value, the min_sum floor and the
+// per-expert scale are router_softmax_topk.comp's, unchanged (a literal transcription of Gemma4::route(),
+// engine/src/poly/gemma4.cpp:938-961).  A prompt batch runs the router's matvec as one grouped GEMM over all tokens
+// (router scores [token][n_expert]), so this variant adds the row's input and output bases and takes its row from
+// the workgroup id; the host then reads the whole batch's ids and weights back with one download a layer.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint N_EXPERT = 128u;   // the shared capacity for the probabilities
+
+layout(binding = 0) readonly buffer L { float logits[]; };
+layout(binding = 1) readonly buffer E { float escale[]; };
+layout(binding = 2) buffer I { int ids[]; };
+layout(binding = 3) buffer W { float weights[]; };
+
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    uint in_base;    // this row's first logit (floats)
+    uint out_base;   // this row's first id and weight
+    float scale;     // 1/sqrt(n_embd) for this model
+    float min_sum;   // the floor ggml's MoE graph puts under the gate sum: 6.103515625e-5
+} pc;
+
+shared float probs[N_EXPERT];
+shared float red[128];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint in_at = pc.in_base + gl_WorkGroupID.x * pc.n_expert;
+    const uint out_at = pc.out_base + gl_WorkGroupID.x * pc.n_used;
+
+    // A true negative infinity, so all-'-inf' logits keep mx = -inf exactly as the reference's logits[0] * scale
+    // initialisation does.  Lanes at or beyond n_expert contribute the same neutral value.
+    float mx = -uintBitsToFloat(0x7f800000u);
+    for (uint e = lid; e < pc.n_expert; e += 128u) {
+        mx = max(mx, logits[in_at + e] * pc.scale);
+    }
+    red[lid] = mx;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            red[lid] = max(red[lid], red[lid + stride]);
+        }
+        barrier();
+    }
+    float my_sum = 0.0;
+    for (uint e = lid; e < pc.n_expert; e += 128u) {
+        probs[e] = exp(logits[in_at + e] * pc.scale - red[0]);
+        my_sum += probs[e];
+    }
+    barrier();
+    red[lid] = my_sum;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            red[lid] += red[lid + stride];
+        }
+        barrier();
+    }
+    const float all = red[0];   // the softmax's total over every expert, as the reference accumulates it
+    const float inv = 1.0 / all;
+
+    if (lid == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            uint best = 0u;
+            for (uint e = 1u; e < pc.n_expert; ++e) {
+                if (probs[e] > probs[best]) {
+                    best = e;
+                }
+            }
+            ids[out_at + k] = int(best);
+            weights[out_at + k] = probs[best] * inv;
+            sum += weights[out_at + k];
+            probs[best] = -1.0;
+        }
+        const float denom = max(sum, pc.min_sum);
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            weights[out_at + k] = weights[out_at + k] / denom * escale[uint(ids[out_at + k])];
+        }
+    }
+}

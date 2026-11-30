@@ -1,0 +1,202 @@
+// attn_batch.comp - one prompt chunk's attention, blocked, in scalar fp32: the online softmax of the reference's
+// generic blocked path (engine/src/poly/kernels.cu:5030-5224, 2253-2306) without cuBLAS, tensor cores or DP4A (Polaris
+// has none of those).
+//
+// Tiling: one workgroup covers a block of T = 8 tokens of one query head, and walks the union of their key rows in
+// blocks of M = 32.  A token block of the queries is the smallest tile that makes one K/V read serve several tokens
+// (the per-token kernel this replaces reads the whole window again for every token), and eight tokens fit the shuffle-
+// free score mapping below: 8 tokens x 32 keys = 256 threads, one thread a (token, key) pair, so a score needs no
+// cross-lane reduction at all.  The value phase gives a warp a token and its lanes the head width, so the value loads
+// are coalesced; O stays in the warp's registers.
+//
+// Scores: thread (j * T + t) computes token t's whole dot with key k0 + j, reading the token's Q row from shared (each
+// row padded four floats so the eight tokens of a warp hit different banks) and the key row from the cache as vec4.
+// The softmax: one thread a token, in the reference's operation order:
+//
+//     mx = the largest allowed score of this block (neutral value -INFINITY)
+//     before = top, now = max(before, mx)
+//     f = mx == -INFINITY ? 1.0 : exp(before - now)      (a block with no allowed key changes nothing)
+//     P = allowed ? exp(score - now) : 0 ;  sum = sum * f + SUM(P) ;  top = now
+//
+// and the values, per block, are O *= f then O += SUM_j P_j * V_j, so O is the sum of every block's weights against the
+// running top; the last step divides by the sum (the reference's attn_scale_kernel, a zero sum writing zero).
+//
+// The mask is the reference's attn_rows() rule, per token, inside a block whose span is the block's union:
+//
+//     lo(p) = window > 0 && p >= window ? p - window + 1 : 0        hi(p) = p   (whole = false: W8's image
+//     allowed keys of p = [lo(p), hi(p)]                                         exception is not here)
+//
+// so the block's first token does not read the block's later rows and a sliding-window token does not read below its
+// window, even though every one of the chunk's K/V rows was written before this dispatch ran.  A block ends where the
+// ring starts over (k0 % ring reaching the end of the ring), so no block straddles the wrap.
+//
+// One workgroup: grid.x is the query head, grid.y the token block.  Shared memory is the Q rows of the block
+// (8 x (MAX_DIM + 4) floats, 16.5 KiB at MAX_DIM 512), the block's scores/weights (8 x 32), and the per-token top, sum
+// and shrink.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint MAX_DIM = 512u;   // the widest head this pipeline was built for (256 or 512)
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer KCACHE { vec4 k4[]; };
+layout(binding = 2) readonly buffer VCACHE { float v_cache[]; };
+layout(binding = 3) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n_kv;
+    uint dim;
+    uint n_head;
+    uint per;          // query heads on one key head
+    uint pos0;         // the chunk's first position
+    uint n_tokens;     // the chunk's tokens
+    uint window;       // 0: a full layer
+    uint ring;         // 0: a full layer's cache, rows by position
+    uint block_tokens; // T: tokens a workgroup covers, one warp each in the value phase
+} pc;
+
+const uint T = 8u;
+const uint M = 32u;
+const uint OMAX = 16u;   // MAX_DIM / 32: values a lane keeps of one head
+
+shared float qs[T][MAX_DIM + 4u];
+shared float scores[T][M];
+shared float top[T];
+shared float sum_t[T];
+shared float shrink[T];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x;
+    const uint first = gl_WorkGroupID.y * pc.block_tokens;
+    if (first >= pc.n_tokens) {
+        return;
+    }
+    const uint live_tokens = pc.n_tokens - first < pc.block_tokens ? pc.n_tokens - first : pc.block_tokens;
+    const uint kv = h / pc.per;
+
+    // The block's Q rows into shared, one bank apart per token.
+    for (uint i = tid; i < T * pc.dim; i += 256u) {
+        const uint t = i / pc.dim;
+        const uint c = i - t * pc.dim;
+        qs[t][c] = t < live_tokens ? q[(first + t) * pc.n_head * pc.dim + h * pc.dim + c] : 0.0f;
+    }
+    if (tid < T) {
+        top[tid] = -uintBitsToFloat(0x7F800000u);
+        sum_t[tid] = 0.0f;
+    }
+    barrier();
+
+    // The union of the block's key rows: the first token's window's start to the block's last token.
+    const uint p_first = pc.pos0 + first;
+    const uint p_hi = p_first + live_tokens - 1u;
+    const uint lo_union = pc.window > 0u && p_first >= pc.window ? p_first - pc.window + 1u : 0u;
+
+    float o[OMAX];
+    for (uint i = 0u; i < OMAX; ++i) {
+        o[i] = 0.0f;
+    }
+
+    for (uint k0 = lo_union; k0 <= p_hi;) {
+        const uint row = pc.ring > 0u ? k0 % pc.ring : k0;
+        uint m = p_hi - k0 + 1u;
+        if (m > M) {
+            m = M;
+        }
+        if (pc.ring > 0u) {
+            const uint to_wrap = pc.ring - row;   // the rows left before the ring starts over
+            if (m > to_wrap) {
+                m = to_wrap;
+            }
+        }
+
+        // A score a (token, key) pair, the whole head width, the key row read four floats at a time.
+        {
+            const uint t = tid % T;
+            const uint j = tid / T;
+            if (j < m && t < live_tokens) {
+                const uint base = (row + j) * pc.n_kv * pc.dim + kv * pc.dim;
+                float acc = 0.0f;
+                for (uint c = 0u; c < pc.dim; c += 4u) {
+                    const vec4 kg = k4[(base + c) >> 2u];
+                    acc += qs[t][c] * kg.x + qs[t][c + 1u] * kg.y + qs[t][c + 2u] * kg.z +
+                           qs[t][c + 3u] * kg.w;
+                }
+                scores[t][j] = acc;
+            }
+        }
+        barrier();
+
+        // The online softmax, a thread a token, in the reference's order (engine/src/poly/kernels.cu:2278-2305).
+        if (tid < T && tid < live_tokens) {
+            const uint t = tid;
+            const uint p = pc.pos0 + first + t;
+            const uint lo = pc.window > 0u && p >= pc.window ? p - pc.window + 1u : 0u;
+            float mx = -uintBitsToFloat(0x7F800000u);
+            for (uint j = 0u; j < m; ++j) {
+                const uint key = k0 + j;
+                if (key >= lo && key <= p) {
+                    mx = max(mx, scores[t][j]);
+                }
+            }
+            const float before = top[t];
+            const float now = max(before, mx);
+            const float f = mx == -uintBitsToFloat(0x7F800000u) ? 1.0f : exp(before - now);
+            float s = 0.0f;
+            for (uint j = 0u; j < m; ++j) {
+                const uint key = k0 + j;
+                const float e = (key >= lo && key <= p) ? exp(scores[t][j] - now) : 0.0f;
+                scores[t][j] = e;
+                s += e;
+            }
+            top[t] = now;
+            sum_t[t] = sum_t[t] * f + s;
+            shrink[t] = f;
+        }
+        barrier();
+
+        // The values: a warp a token, its lanes the head width; the running O shrunk to the new top, then this block's
+        // weights against the rows in ascending key order.
+        {
+            const uint t = tid >> 5u;
+            const uint lane = tid & 31u;
+            if (t < live_tokens) {
+                const float f = shrink[t];
+                for (uint i = 0u; i < OMAX; ++i) {
+                    if (lane + i * 32u < pc.dim) {
+                        o[i] *= f;
+                    }
+                }
+                for (uint j = 0u; j < m; ++j) {
+                    const float w = scores[t][j];
+                    const uint base = (row + j) * pc.n_kv * pc.dim + kv * pc.dim;
+                    for (uint i = 0u; i < OMAX; ++i) {
+                        const uint c = lane + i * 32u;
+                        if (c < pc.dim) {
+                            o[i] += w * v_cache[base + c];
+                        }
+                    }
+                }
+            }
+        }
+        barrier();   // the block's weights are read before the next block's scores overwrite them
+        k0 += m;
+    }
+
+    // O divided by the token's softmax sum, as the reference's last scale does; a zero sum writes zero.
+    {
+        const uint t = tid >> 5u;
+        const uint lane = tid & 31u;
+        if (t < live_tokens) {
+            const float s = sum_t[t];
+            const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+            for (uint i = 0u; i < OMAX; ++i) {
+                const uint c = lane + i * 32u;
+                if (c < pc.dim) {
+                    result[(first + t) * pc.n_head * pc.dim + h * pc.dim + c] = o[i] * inv;
+                }
+            }
+        }
+    }
+}

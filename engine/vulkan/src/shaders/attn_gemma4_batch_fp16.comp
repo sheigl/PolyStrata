@@ -1,0 +1,150 @@
+// attn_gemma4_batch_fp16.comp - attn_gemma4.comp for one token of a batch, with the ring separated from the window.
+//
+// The scores, the softmax and the value sum are attn_gemma4.comp's, unchanged: the score of a key is the reference's
+// attend() score with a scale of 1.0 (engine/src/poly/gemma4.cpp:677-737), the softmax weights the values, and the
+// key rows are the reference's attn_rows() (engine/src/poly/kernels.cu:1504-1517) with the token's own position as
+// the last row.  Attending a token at `pos` therefore still sees exactly [max(0, pos - window + 1) .. pos], whatever
+// else is already in the cache: the caller runs this for a token right after that token's qk_rope, so a token never
+// reads a row written after it, and the row set alone would keep it causal even if a whole batch were present.
+//
+// Two things are added for a batch:
+//
+//   q_base, out_base  the token's Q and output rows in the token-major buffers (Q and out are [token][n_head][dim]).
+//   ring              the cache's modulus, which is no longer the window.  The sliding-window cache is a ring of
+//                     min(context, window + batch capacity) rows, which is how the reference allocates it (ring_,
+//                     engine/src/poly/gemma4.cpp:254-260), so a row one token writes cannot land on a slot another
+//                     token of the same call still reads.  Today the caller stores each token's row immediately before
+//                     that token's attention (gemma4_model.cpp, layer_attention_batch), which a ring of exactly
+//                     `window` would also survive; the larger ring is what makes the layout independent of that
+//                     ordering, and W1's Milestone 3 will store a whole batch before reading it.  `window` stays the
+//                     span and `ring` only addresses the cache.  ring == 0 is a full layer, whose rows are by
+//                     position.
+//
+// One workgroup per query head, 256 threads, as attn_gemma4.comp.  The scores live in shared memory sized by
+// specialization constant 0 (the ring, or the context of a full layer).
+//
+// W2's fp16 cache: the fp32 file's shader with only the key and value fetches changed.  The caches are uint arrays of
+// cap * kvl / 2 words, two halves a word; unpackHalf2x16 is a conversion instruction, so no fp16 arithmetic is needed.
+// dim (256 or 512), every row stride and the cache base are even (the base is 0 in this model), so value i of a head
+// is word (base + i) >> 1, half i & 1.  The score, the softmax and the value sum stay fp32 and in the same order as the
+// fp32 file.
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint CAP = 2048u;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer KCACHE { uint k_cache[]; };
+layout(binding = 2) readonly buffer VCACHE { uint v_cache[]; };
+layout(binding = 3) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n_kv;
+    uint dim;
+    uint pos;
+    uint window;   // 0: a full layer's span
+    uint k_base;   // the layer's slot's floats in KCACHE
+    uint v_base;   // and in VCACHE
+    uint per;      // query heads on one key head (n_head / n_kv)
+    uint ring;     // the cache's modulus for a sliding-window layer; 0 for a full one
+    uint q_base;   // this token's Q row
+    uint out_base; // this token's output row
+} pc;
+
+shared float qs[512];
+shared float scores[CAP];
+shared float part[256];
+
+// The maximum over the workgroup, broadcast to every thread, with a true -infinity as the neutral value so an idle
+// thread takes no part in it.  The leading barrier lets the previous reduction's read of part[0] finish.
+float block_max(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] = max(part[gl_LocalInvocationID.x], part[gl_LocalInvocationID.x + stride]);
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+// The sum over the workgroup, broadcast to every thread.
+float block_sum(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] += part[gl_LocalInvocationID.x + stride];
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+// The cache row of position j: the ring's slot, or the position itself for a full layer.
+uint row_of(uint j) {
+    return pc.ring > 0u ? j % pc.ring : j;
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint kv = h / pc.per;
+    const uint lo = pc.window > 0u && pc.pos + 1u > pc.window ? pc.pos + 1u - pc.window : 0u;
+    const uint nk = pc.pos - lo + 1u;
+    if (nk > CAP) {
+        return;
+    }
+
+    for (uint c = lid; c < pc.dim; c += 256u) {
+        qs[c] = q[pc.q_base + h * pc.dim + c];
+    }
+    barrier();
+
+    for (uint i = lid; i < nk; i += 256u) {   // a strided subset of the keys, each thread the whole dot
+        const uint row = row_of(lo + i);
+        const uint base = pc.k_base + (row * pc.n_kv + kv) * pc.dim;
+        float dot = 0.0;
+        for (uint c = 0u; c < pc.dim; ++c) {
+            const uint w = (base + c) >> 1u;
+            const vec2 pair = unpackHalf2x16(k_cache[w]);
+            dot += qs[c] * ((c & 1u) != 0u ? pair.y : pair.x);
+        }
+        scores[i] = dot;   // no scale: the norms set the scores' size
+    }
+    barrier();
+
+    float mx = -uintBitsToFloat(0x7F800000u);
+    for (uint i = lid; i < nk; i += 256u) {
+        mx = max(mx, scores[i]);
+    }
+    mx = block_max(mx);
+
+    float sum = 0.0;
+    for (uint i = lid; i < nk; i += 256u) {
+        const float e = exp(scores[i] - mx);
+        scores[i] = e;
+        sum += e;
+    }
+    const float inv = 1.0 / block_sum(sum);
+    for (uint i = lid; i < nk; i += 256u) {
+        scores[i] *= inv;
+    }
+    barrier();
+
+    for (uint d = lid; d < pc.dim; d += 256u) {   // a strided subset of the values, over every key
+        float acc = 0.0;
+        for (uint i = 0u; i < nk; ++i) {
+            const uint row = row_of(lo + i);
+            const uint at = pc.v_base + (row * pc.n_kv + kv) * pc.dim + d;
+            const vec2 pair = unpackHalf2x16(v_cache[at >> 1u]);
+            acc += scores[i] * ((d & 1u) != 0u ? pair.y : pair.x);
+        }
+        result[pc.out_base + h * pc.dim + d] = acc;
+    }
+}

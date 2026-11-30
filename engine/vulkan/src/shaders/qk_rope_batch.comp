@@ -1,0 +1,138 @@
+// qk_rope_batch.comp - qk_rope.comp for one token of a batch: the same Q/K per-head RMS norm and NEOX rotation and
+// V's unweighted per-head norm, reading the token's Q/K/V projections at their place in a token-major batch buffer.
+//
+// The arithmetic, the cache rule and the push block are qk_rope.comp's; the three added bases are the only difference.
+// A batch projects every token's Q/K/V in one grouped GEMM (Q [token][n_head][dim], K/V [token][n_kv][dim], token
+// major), and this shader is run once a token with q_base, kraw_base and vraw_base at that token's row.  The caller
+// runs it immediately before that token's attention (gemma4_model.cpp, layer_attention_batch), so a token's own row
+// is in the cache before its attention reads it and no row is read before it is written.  Causality is the attention's
+// own row rule, not the absence of rows; the reference stores a whole call's rows first (gemma4.cpp:701-702) and this
+// milestone reaches the same rows one token at a time.
+//
+//     inv = rsqrt(sum(x[i]^2 over all dim) / dim + eps)
+//     Q/K: xr[i] = x[i] * inv * w[i]                       V: xr[i] = x[i] * inv
+//     theta_scale = pow(rope_base, -2 / n_rot)                                                      (once)
+//     turn  = pos * pow(theta_scale, j);   theta = has_factors ? turn / factors[j] : turn
+//     y[j]           = x0 * cos(theta) - x1 * sin(theta)     with x0 = xr[j], x1 = xr[j + n_rot/2]
+//     y[j + n_rot/2] = x0 * sin(theta) + x1 * cos(theta)     and j below n_rot/2
+//
+// Values at or past n_rot are normed and not turned.  Q is written back in place at q_base; K and V go to the cache
+// row `pos % ring` of a sliding-window layer (ring is the enlarged ring: window + the batch capacity) or row `pos` of
+// a full one.  Workgroups: [0, n_head) are Q's heads, [n_head, n_head + n_kv) K's, [n_head + n_kv, n_head + 2*n_kv)
+// V's, exactly as qk_rope.comp numbers them.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) buffer Q { float q[]; };                     // in: the projection, out: normed and turned
+layout(binding = 1) readonly buffer KRAW { float k_raw[]; };
+layout(binding = 2) readonly buffer VRAW { float v_raw[]; };     // k_raw too when v_is_k
+layout(binding = 3) readonly buffer QNORM { float q_norm[]; };
+layout(binding = 4) readonly buffer KNORM { float k_norm[]; };
+layout(binding = 5) readonly buffer FACTORS { float factors[]; };   // a dummy buffer when has_factors = 0
+layout(binding = 6) buffer KCACHE { float k_cache[]; };
+layout(binding = 7) buffer VCACHE { float v_cache[]; };
+
+layout(push_constant) uniform PC {
+    uint n_head;
+    uint n_kv;
+    uint dim;
+    uint n_rot;
+    uint pos;
+    uint ring;         // 0: a full layer's cache, rows by position
+    uint k_base;       // the layer's slot's floats in KCACHE
+    uint v_base;       // and in VCACHE
+    uint has_factors;
+    uint v_is_k;       // V's input is the raw key projection (a full layer)
+    uint q_base;       // this token's Q projection row
+    uint kraw_base;    // this token's K projection row
+    uint vraw_base;    // this token's V projection row (unused when v_is_k)
+    float eps;
+    float rope_base;
+} pc;
+
+shared float xs[512];        // the head's input values
+shared float ys[512];        // and its result
+shared float part[256];
+
+// The sum over the workgroup, broadcast to every thread.  The leading barrier lets the previous reduction's last
+// read of part[0] finish before this one overwrites it.
+float block_sum(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] += part[gl_LocalInvocationID.x + stride];
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint b = gl_WorkGroupID.x;
+    const bool is_q = b < pc.n_head;
+    const bool is_k = b >= pc.n_head && b < pc.n_head + pc.n_kv;
+    const uint h = is_q ? b : (is_k ? b - pc.n_head : b - pc.n_head - pc.n_kv);
+
+    for (uint i = lid; i < pc.dim; i += 256u) {
+        if (is_q) {
+            xs[i] = q[pc.q_base + h * pc.dim + i];
+        } else if (is_k) {
+            xs[i] = k_raw[pc.kraw_base + h * pc.dim + i];
+        } else {
+            xs[i] = pc.v_is_k != 0u ? k_raw[pc.kraw_base + h * pc.dim + i]
+                                    : v_raw[pc.vraw_base + h * pc.dim + i];
+        }
+    }
+    barrier();
+
+    float ss = 0.0;
+    for (uint i = lid; i < pc.dim; i += 256u) {
+        ss += xs[i] * xs[i];
+    }
+    const float inv = inversesqrt(block_sum(ss) / float(pc.dim) + pc.eps);
+
+    if (!is_q && !is_k) {   // V: the norm alone, no weight and no turn
+        for (uint i = lid; i < pc.dim; i += 256u) {
+            ys[i] = xs[i] * inv;
+        }
+    } else {
+        const uint pair = pc.n_rot >> 1u;
+        const float theta_scale = pc.n_rot > 0u ? pow(pc.rope_base, -2.0 / float(pc.n_rot)) : 1.0;
+        for (uint i = lid; i < pc.dim; i += 256u) {   // at or past n_rot: the norm, no turn
+            if (i >= pc.n_rot) {
+                ys[i] = xs[i] * inv * (is_q ? q_norm[i] : k_norm[i]);
+            }
+        }
+        for (uint j = lid; j < pair; j += 256u) {   // one thread a pair, both of its values
+            const float turn = float(pc.pos) * pow(theta_scale, float(j));
+            const float theta = pc.has_factors != 0u ? turn / factors[j] : turn;
+            const float x0 = xs[j] * inv * (is_q ? q_norm[j] : k_norm[j]);
+            const float x1 = xs[j + pair] * inv * (is_q ? q_norm[j + pair] : k_norm[j + pair]);
+            const float c = cos(theta);
+            const float s = sin(theta);
+            ys[j] = x0 * c - x1 * s;
+            ys[j + pair] = x0 * s + x1 * c;
+        }
+    }
+    barrier();
+
+    if (is_q) {
+        for (uint i = lid; i < pc.dim; i += 256u) {
+            q[pc.q_base + h * pc.dim + i] = ys[i];
+        }
+        return;
+    }
+    const uint row = pc.ring > 0u ? pc.pos % pc.ring : pc.pos;
+    const uint base = (is_k ? pc.k_base : pc.v_base) + (row * pc.n_kv + h) * pc.dim;
+    for (uint i = lid; i < pc.dim; i += 256u) {
+        if (is_k) {
+            k_cache[base + i] = ys[i];
+        } else {
+            v_cache[base + i] = ys[i];
+        }
+    }
+}

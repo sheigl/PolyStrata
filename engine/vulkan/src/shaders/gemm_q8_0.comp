@@ -1,0 +1,122 @@
+// gemm_q8_0.comp - one row of GGUF Q8_0 weights against a batch of fp32 vectors.
+//
+// matvec_q8_0's row staging and block decode, turned into a grouped GEMM: the row is copied into shared memory once
+// (coalesced loads) and every token of the batch is dotted against that copy, so a prompt batch reads the row from the
+// card once instead of once a token.  The tokens are batched in groups of eight with one transposed reduction a group
+// (see gemm_q4_k.comp for why: a per-token reduction and its three barriers measured slower than the matvecs this
+// shader replaces).  Each thread keeps eight per-token accumulators in registers and the decode of a block is reused
+// by all eight; one output's arithmetic is the matvec's.
+//
+// A Q8_0 block is 34 bytes (a half scale and 32 signed bytes) and blocks are not 4-byte aligned, so the workgroup
+// stages the row before decoding it.  The shared array is sized by specialization constant 0 to the row's words plus
+// a word of slack.  Rows must be a multiple of 64 values (keeps row offsets 4-byte aligned).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 1088u;
+
+const uint TOKENS = 8u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;      // workgroups on x: the weight rows this dispatch computes
+    uint k;         // values a row
+    uint row0;      // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;    // token 0's first input value
+    uint x_stride;  // values between tokens in the input
+    uint y_base;    // token 0's first output value
+    uint y_stride;  // values between tokens in the output
+    uint n_tokens;  // the batch
+} pc;
+
+shared float red[64 * TOKENS];
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+// Four bytes at an offset that is not necessarily 4-byte aligned, from shared memory.
+uint sword(uint off) {
+    const uint shift = (off & 3u) << 3;
+    const uint lo = sh[off >> 2] >> shift;
+    const uint hi = shift == 0u ? 0u : (sh[(off >> 2) + 1u] << (32u - shift));
+    return lo | hi;
+}
+
+int s8(uint bits) {
+    const int v = int(bits & 0xFFu);
+    return v >= 128 ? v - 256 : v;
+}
+
+// Four values from one weight word, one 16-byte activation load.
+void accum(uint bits, uint xbase, inout float qx) {
+    const vec4 xv = x[xbase >> 2];
+    qx += float(s8(bits)) * xv.x + float(s8(bits >> 8)) * xv.y + float(s8(bits >> 16)) * xv.z +
+          float(s8(bits >> 24)) * xv.w;
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const bool live = gl_WorkGroupID.x < pc.rows;
+    const uint blocks = pc.k / 32u;
+    const uint row_off = row * (blocks * 34u);
+    const uint uints = (blocks * 34u + 3u) / 4u;
+
+    if (live) {
+        for (uint i = lid; i < uints; i += 64u) {
+            sh[i] = w[(row_off >> 2) + i];
+        }
+    }
+    barrier();
+
+    for (uint g = 0u; g < pc.n_tokens; g += TOKENS) {
+        const uint nt = pc.n_tokens - g < TOKENS ? pc.n_tokens - g : TOKENS;
+        float acc[TOKENS];
+        for (uint t = 0u; t < TOKENS; ++t) {
+            acc[t] = 0.0;
+        }
+        if (live) {
+            for (uint b = lid; b < blocks; b += 64u) {
+                const uint off = b * 34u;
+                const uint d = sbyte(off) | (sbyte(off + 1u) << 8);
+                const float df = unpackHalf2x16(d).x;
+                const uint qbase = off + 2u;
+                for (uint t = 0u; t < TOKENS; ++t) {
+                    if (t < nt) {
+                        const uint xbase = pc.x_base + (g + t) * pc.x_stride + b * 32u;
+                        float qx = 0.0;
+                        accum(sword(qbase + 0u), xbase + 0u, qx);
+                        accum(sword(qbase + 4u), xbase + 4u, qx);
+                        accum(sword(qbase + 8u), xbase + 8u, qx);
+                        accum(sword(qbase + 12u), xbase + 12u, qx);
+                        accum(sword(qbase + 16u), xbase + 16u, qx);
+                        accum(sword(qbase + 20u), xbase + 20u, qx);
+                        accum(sword(qbase + 24u), xbase + 24u, qx);
+                        accum(sword(qbase + 28u), xbase + 28u, qx);
+                        acc[t] += df * qx;
+                    }
+                }
+            }
+        }
+        for (uint t = 0u; t < TOKENS; ++t) {
+            red[lid * TOKENS + t] = t < nt ? acc[t] : 0.0;
+        }
+        barrier();
+        if (lid < nt) {
+            float total = 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                total += red[i * TOKENS + lid];
+            }
+            if (live) {
+                y[pc.y_base + (g + lid) * pc.y_stride + gl_WorkGroupID.x] = total;
+            }
+        }
+        barrier();
+    }
+}

@@ -492,6 +492,79 @@ unreviewed pass.
 differ from us and must not be copied: external flash attention adds `FATTN_KQ_MAX_OFFSET = 3*0.6931` to its block
 maximum for fp16-range reasons, and it consumes an explicit mask tensor where we compute masks from positions.
 
+**Milestone 1 status (implemented 2026-11-29, awaiting re-review).** `forward_batch` exists in
+`src/gemma4_model.{hpp,cpp}`, the grouped GEMMs are new shaders (`gemm_f32/q8_0/q5_0/q4_k/q6_k.comp`, tokens batched
+in groups of eight with one transposed reduction a group), and `embed_q6k_rows`, `qk_rope_batch`,
+`attn_gemma4_batch` (with `ring` as its own modulus, separate from `window`) and `router_softmax_topk_rows` carry the
+per-token work. The per-token rope and attention are **interleaved** (token t's row is stored immediately before token
+t's attention, not all rows first), which is causal and correct; the enlarged ring keeps the cache layout independent
+of that ordering, and `src/runtime.cpp`'s sequence descriptor pool was raised to 2048 sets because one 256-row layer's
+dense sequence records 785 of them (3,636 storage descriptors of 8,192). The CLI has `--prompt-batch N` (off by
+default, 32..256). `tests/gemma4_batch_test.cpp` checks each
+new shader against a CPU reference, the ring's causality, and then a real model at 1, 31, 32, 33, 64 and 200 tokens:
+the batched prompt's greedy ids match the serial path in all six cases, a 312-token prompt's eight greedy tokens
+produce identical text through the runner in both modes, and all four golden texts still match with `--prompt-batch
+32` (those prompts are under 32 tokens, so that exercises the enlarged ring and the one-token path, not a full chunk). Measured on the RX 580 (see docs/VULKAN.md): 228 → 209 ms/token for a 256-token prompt in one
+process (second of two runs), and within run-to-run noise on long prompts in separate processes, because the
+per-token attention and the per-token expert staging dominate (Milestone 2 was not done at that point; see below).
+The sliding-window ring is `min(ctx, window + capacity)`; Milestone 1's batch buffers and the larger rings cost about
+19 MiB at 32 tokens and 154 MiB at 256 (6.7 + 12.5 and 53.8 + 100 MiB, derived from the loader's expressions at
+`--ctx 2048`), and with the flag off nothing is allocated and the serial path is unchanged.
+
+**Milestone 2 status (implemented 2026-11-29, awaiting quality review).** The batched MoE is grouped by expert. The
+compact-row plan is its own host-only unit, `src/moe_rows.{hpp,cpp}` (`rr`, `counts`/`bounds`, `tok`, `place`, the
+distinct expert list), checked by `tests/moe_rows_test.cpp` without a card; the model builds it from the router
+readback and runs each distinct expert once: one grouped GEMM for its gate and one for its up (the expert's weight row
+read once for its compact rows), GeGLU, one down GEMM, then the down outputs scattered with `place` into
+`[token][n_used][n_embd]` and the weighted sum in each token's original top-k order. Resident experts are read in
+place from their cache slots; missing ones are staged in rounds of at most `n_used` experts through the host arena and
+two round buffers, never into a cache slot. The batch path calls `ExpertCache::slot_of()` only, never `plan()`, and
+`tests/gemma4_batch_test.cpp` checks that every layer's `cache_view` (slots, occupants, hits, misses, evictions) is
+identical before and after a 32-row chunk - on a fresh cache and again after four one-token calls have filled some
+slots, where layer 1's eight forced experts must then be served in place with nothing gathered - that
+`cache_evictions` stays 0, and - with forced picks - that layer 1
+(eight distinct experts) gathers 8 slices in 1 round, layer 2 (one expert in all eight slots) gathers 1, and layer 3
+(sixteen distinct experts across positions) gathers at least 16 in two or more rounds. Four new shaders carry the row
+work: `gather_rows`, `scatter_rows`, `geglu_mul_rows`, `moe_sum_rows`. Measured on the RX 580 (see docs/VULKAN.md): a
+312-token prompt at `--prompt-batch 256` runs at 7.51 tokens/s against the serial 3.46 and Milestone 1's 2.96-3.40,
+and gathered bytes fall from 229.2 MB a position at 32 rows to 77.4 at 256; the win needs large chunks, because a
+frozen cache cannot reuse a previous chunk's residents (at 32 rows Milestone 2 is about 14% slower than Milestone 1 at
+903 tokens). Its compact buffers and round staging add about 43 MiB at 32 rows and 116 MiB at 256 (the round staging
+33 MiB at either size), which is why the current build's expert-cache budget is 63 MiB and 269 MiB below the serial
+run's. Layers without a device cache and calls below 32 rows keep the per-token path, so decode is unchanged.
+
+Also fixed here, because Milestone 2's larger chunks exposed it: a layer's 256 per-token attention dispatches in one
+submission, at a position past the sliding window, reset the device at 1839 tokens (`VK_ERROR_DEVICE_LOST`); the same
+chunk shape failed with Milestone 1's per-token MoE, so it was the batched graph's submission length, not the
+grouping. The per-token rope and attention are now submitted in segments of `kAttentionSegment` (32) rows, and the
+1839-token prompt at `--prompt-batch 256` completes.
+
+**Milestone 3 status (implemented 2026-11-30, awaiting quality review).** The batched prompt's attention is one
+dispatch over the whole chunk, `src/shaders/attn_batch.comp`, run after every one of the chunk's K/V rows is stored
+(`layer_attention_batch_blocked` in `src/gemma4_model.cpp`); the per-token attention stays for the serial graph and
+for calls below the 32-row threshold (decode and a final partial chunk). A layer without a device cache (the S5
+fallback) keeps its experts per token; its attention is selected by the row count alone, so a 32-row chunk of such a
+layer runs the blocked attention too. The tiling is one
+workgroup a query head and 8 tokens, key blocks of 32 over the block's union of rows, split where the ring starts
+over. Scores are scalar fp32; the softmax is the reference's online one (block max, P, `shrink = exp(old_top-new_top)`,
+`O *= shrink`, `sum = old_sum*shrink + ΣP`, `O += P·V`, then divided by the sum, a zero sum writing zero); the mask is
+`attn_rows()` per token inside the union block; a block with no allowed key for a token keeps its state (`f = 1.0` when
+the max is `-INFINITY`). 8 tokens x 32 keys = 256 threads, so a score is one thread's whole dot with no cross-lane
+reduction, and the value phase is a warp a token with coalesced loads. No new buffers; two pipelines, one per head
+width (the specialization constant sizes the 8 x (dim+4) shared Q rows, 16.5 KiB at 512). `Stats::attention_seconds`
+times the attention sequences and the runner prints it with `--stats`. Coverage: `tests/gemma4_batch_test.cpp` now
+compares the blocked kernel against the per-token one on the same Q and cache for both layer shapes, token blocks of
+1..16 (partial and full), positions before/at/after the window, across the ring's wrap and with a block split at the
+wrap (worst relative error 2.5e-06 at dim 256 and 4.3e-06 at dim 512), and checks both masks by changing rows a query
+must not read (a full-layer query's output is unchanged when every later row is 1e30; a sliding-window token's is
+unchanged when rows below its window are). Measured on the RX 580 (see docs/VULKAN.md): a 903-token prompt at
+`--prompt-batch 256` went from 130.33 s (6.93 tokens/s) with 39.35 s of attention to **88.88 s (10.16 tokens/s)** with
+**1.30 s** of attention; 1839 tokens from 312.57 s (5.88) to **176.90 s (10.40)**; at chunks of 32 the attention fell
+from 40.34 s to 3.71 s. The runner's greedy text is byte-identical to the serial path on a 312-token prompt at chunks
+of 32 and 256 and, with the ids, on a 903-token prompt at 256. The kernel keeps fp32 Q/K/V/scores/O where the reference
+rounds Q and P to fp16 - a numerical difference, not an attempt to bit-match - and the blocked path is used only from
+32 rows up.
+
 ## W2 — fp16 KV cache
 
 **Outcome.** An opt-in `--kv fp16` that stores keys and values as packed halves, halving KV memory and attention
@@ -533,6 +606,27 @@ specialization constant, keeping the fp32 path), `src/gemma4_model.{hpp,cpp}` (a
 
 **Effort/risk.** Small to medium. The risk is index arithmetic, and it is exactly what the existing ring and
 sentinel tests are good at catching.
+
+**Status (implemented 2026-11-30, awaiting quality review).** `--kv fp32|fp16` is on the CLI and `Gemma4Params::kv_fp16`
+on the model; the default is fp32 and byte-identical. The five KV-touching shaders have fp16 variants alongside the fp32
+files (`qk_rope_fp16`, `qk_rope_batch_fp16`, `attn_gemma4_fp16`, `attn_gemma4_batch_fp16`, `attn_batch_fp16`), each a
+copy with only the cache fetch or store changed to `unpackHalf2x16`/`packHalf2x16`; the model builds the pipelines for
+the run's format at load, so the dispatch sites have no branch and a run cannot mix formats. Caches are `uint` arrays of
+`cap * kvl / 2` words, allocated at 2 bytes a value (fp32: 4), and `Stats::kv_bytes` plus a `--stats` banner line report
+them. Value `i` of a head is word `(base + i) >> 1`, half `i & 1`; dim, every row stride and the base are even, so a
+pair never straddles a word. On RADV/Polaris `packHalf2x16` **truncates** (measured: -0.190492883 stores as
+-0.190429688), so a stored value is within one fp16 ulp of the fp32 value while the read path is exact. Coverage: a
+conversion sweep with ten known patterns and eighteen magnitudes (worst error 0.67 of a half ulp); the packed write
+against the fp32 writer within one fp16 ulp with untouched rows at their sentinel; and the serial, per-token batch and
+blocked fp16 readers against the fp32 readers on a cache holding the host-unpacked halves, **bit-exact** (0.00e+00) for
+both layer shapes, across the ring's wrap and with the blocked path, plus one case a shape against the double
+reference. Measured on the RX 580 at `--ctx 2048`: **480 -> 240 MiB** (serial) and **580 -> 290 MiB**
+(`--prompt-batch 256`), the expert budget up by the same 240/290 MiB; the greedy text and ids are identical in both
+formats on a 312-token serial prompt and a 903-token prompt at `--prompt-batch 256`, which is prompt-dependent rather
+than guaranteed (review measured a 341-token prompt diverging at a four-way near-tie with the fp32 top four within
+0.062 logits, and the `code` golden flips at 0.135); prompt rates 3.49 vs 3.56 and 9.31 vs 10.06 tokens/s, inside this
+card's run-to-run spread, so no speedup is claimed. Against llama.cpp (fp16 KV by
+default) `--kv fp32` matches 4 of 4 golden texts and `--kv fp16` 3 of 4, the `code` case flipping a near-tie.
 
 ## W3 — Overlapping transfers with compute
 
@@ -577,6 +671,47 @@ invariant still holds (the W6-style adversarial cache test must still pass).
 
 **Effort/risk.** (1) small, (2) medium, (3) medium-high. The risk is synchronization, and it is the kind of bug
 that passes a 16-token golden case and corrupts a long conversation, so the acceptance run must be long.
+
+**Status (step 1 measured 2026-11-30, no overlap implemented; awaiting the orchestrator's choice).** `--stats` now
+prints a phase table: the host clock around every synchronous submission, the host staging, the router readback and the
+runner's tail (logits download, sampling, print), behind `Gemma4Params::phase_timing` (set by `--stats`, no clock read
+when off, no GPU timestamp, no extra submission; the same decode produced the same ids with and without it). Measured
+on the RX 580: an empty sequence costs 64 us, so the serial decode's 61 submissions a token carry a 3.9 ms floor (2.4%).
+A 128-token serial greedy decode (89.9% hit rate) took 161.4 ms a token: layer submission (attention + router matvec +
+dense MLP) 34.8 ms (21.6%), expert submission 79.0 (49.0%), host staging 31.5 (19.5%), head 7.2 (4.5%), logits download
+7.6 (4.7%), sampling 1.1 (0.7%), router readback 0.0, print 0.0, gap 0.1. A sampled decode (`--temp 0.8`, 73.3% hits -
+closer to the handover's 69.4%) took 276 ms a token: layer 32.5 (11.8%), gather 75.1 (27.2%), experts 147.7 (53.5%),
+head 7.2, logits 10.7, sampling 2.4. `--expert-vram-mib 3000` (47.13 misses a position against 24.35) took 250 ms a
+token (gather 50.3, experts 146.9), so **each missing expert costs 0.83 ms of host staging and 2.98 ms of expert
+submission (3.8 ms)**, a miss copies 3.77 MB on average (91.7/24.35 and 177.1/47.13 agree; 4.34 MB is the largest
+slice) at about 1.26 GB/s from the host-visible arena, and the expert matvecs are a roughly constant 6.5 ms a token. The batched prefill is the same story: a 312-token prompt at
+`--prompt-batch 256` took 37.25 s (8.38 tokens/s), 82% of it staging + expert submissions, the blocked attention 0.8 ms
+a token; at chunks of 32, 94.56 s (91% staging). A batched prompt leaves the cache frozen (0.9% hits), so the first
+decode tokens after it refill it (741 ms a token over 7 forwards) against 161 ms once warm. **Recommendation:** option
+2 (prefetch into two staging arenas) was worth building next; option 1 is a safe 5-6%; option 3 is only the mechanism
+to carry option 2's copies.
+
+**Step 2 built and measured option 2 (2026-11-30, RX 580). The prefetch does not pay; the flag stays off.** The
+mechanism is `--prefetch-experts N`: rank a layer's non-resident experts by cumulative pick frequency (the reference's
+`plan_ahead`), gather the top N into the second arena while the current layer's expert sequence runs asynchronously,
+and submit the expert sequence before the host gather (`sequence_end_async`/`sequence_wait`). A wrong prediction is
+gathered as before; no cache slot or LRU entry is touched. The previous token's picks are not a predictor: **30,624 of
+30,624 were still resident** when the prefetch ran. The frequency ranking has a rankable list, but it covers only
+about a third of the misses: the measured N=3 row took 9,704 experts over 3,828 visits (2.53 a visit, which rules out
+an earlier 1.7-member list - 1.7 was the N=2 take), and a replay of the dumped router picks through the same LRU (an
+estimate) puts the list at about 17.5 a layer-visit with 32% of misses rankable and 68% first-time. The prefetch hit
+2.2-2.3% of its experts (2.4/4.4/6.7% of the misses measured), little better than random, and it removes only a miss's
+host staging, never its ~2.98 ms copy: even a perfect predictor is bounded by the ~33 ms/token of staging at N=0,
+while the prefetch itself cost 30-57 ms/token at N=1/2. On a 128-token greedy decode (28,681 hits, 3,239 misses, 89.9%,
+identical for every N): 164 ms/token at N=0, 167 at N=1, 186 at N=2, 190 at N=3; the host staging barely moved (33.1 →
+29.4 ms) while the prefetch added 56.9 ms a token of host writes, about half of which did not hide under the GPU. The 32-token sampled pairs were too noisy to add evidence:
+one moved 177 → 201 ms/token at N=2 (28 of 445 prefetched used, 1.6% of 1,795 misses), a second 228 → 222 (12 of 942,
+0.6% of 1,853), with the same picks and staging moving both ways. The card exposes a second compute/transfer family
+(four queues), so option 3 is possible, but a layer's copies depend on that layer's router and could only hide behind
+its share of the matvecs (about 0.2 ms a layer); the 2% prediction is the blocker, not the queue. The lever is the miss
+rate and bytes (cache size/format), not overlap. Flag off is the default; golden 4/4 with the flag off and on, and the
+greedy 128/300-token, sampled 32-token and batched 312-token ids/text are identical with the flag on. ctest 15/15 with
+the model. Details: VULKAN.md, "The prefetch overlap, measured (W3, step 2)".
 
 ## W4 — The MTP draft head (speculative decoding)
 
@@ -767,6 +902,84 @@ Mirror the reference's own checks, all runnable without CUDA:
 is, and they only fail at scale. Get the sequential verify correct and tested first, then make it fast with W1's
 batched verify. Do not enable speculation by default, and do not quote a speedup measured on another model.
 
+**Status (2026-11-30): W4a is split; W4a-1 (Q4_0 + the assistant loader) is complete and awaiting review; W4a-2 (one
+draft step) is the boundary.** The full W4a (Q4_0, the loader, a new Q-only norm+RoPE shader, the attention's
+span/ring separation, the target accessor, the four layers' math and a CPU reference) is much larger than one
+reviewable pass, so the split is at the doc's own measurable point. **W4a-1:** `matvec_q4_0.comp` (32 values in 18
+bytes: a half scale and nibbles, `d*(nibble-8)`, shared staging, fp32 accumulation); Q4_0 in `kind_of` (32-value
+blocks, 18 bytes a block); the grouped-GEMM path refuses Q4_0 instead of reading it as F32. The test's host
+dequantizer is written from the formula and covers a synthetic sweep (positive, negative, 65504/-65504, the smallest
+and largest fp16 subnormal, zero) and slices of the real `blk.0.attn_q`, `nextn.pre_projection` and `token_embd`
+tensors; the worst absolute differences were 1.2e-6 to 4.1e-13 on the normal/subnormal rows and 2.36 on the 65504
+rows (values ~1e6), all within tolerance. `src/gemma4_draft.{hpp,cpp}` validates the `gemma4-assistant` contract
+(4 blocks, A 1024, E 2816, ff 8192, 16 heads, n_kv [8,8,8,2], pattern [swa,swa,swa,full], dims 256/512, RoPE 256/512,
+bases 1e4/1e6, eps 1e-6, window 1024, vocab 262144) and all 49 tensors, then uploads them: 45 device tensors plus the
+four `layer_output_scale` host scalars, 225.2 MB, 0.47 s warm (2.50 s cold) on the RX 580; the loader's
+`draft_vocab` parameter (the runner's `--draft-vocab N`) keeps N output rows for the proposal matvec, but the whole
+144 MiB token table is still uploaded. The refusals (wrong architecture, a missing tensor, a wrong shape, a wrong type) are tested from copies
+of the real tensor list. The target's raw golden is 4/4. `tests/gemma4_draft_test.cpp` is in ctest and skips 77
+without `STRATA_VK_DRAFT` or a device. The loader test also asserts the four `layer_output_scale` values and the rope
+factors' 64 ones plus 192 1e30 values.
+
+**W4a-2a (Q-only RoPE, span/ring attention, target accessor) is implemented; W4a-2b (the one step and its CPU
+reference) remains.** `q_rope.comp` is the Q half of `qk_rope` (per-head RMS with `attn_q_norm`, NEOX at `pos` with the
+block's base/factors) and stores nothing; `qk_rope` is unchanged. `attn_gemma4.comp`/`attn_gemma4_fp16.comp` gained a
+`ring` push separate from `window`: the target's serial calls pass `ring = cap` (its old `pos % window`), while the
+draft's SWA read is a 1023-row span over the target's 1024-row cache. `Gemma4DraftTarget`/`Gemma4Model::draft_target()`
+exposes the target's Q6_K token table, the head's normalized hidden state and layers 28/29's K/V, `n_kv`, `dim` and
+`cap`, and refuses `--kv fp16`; the batched head copies its last-token row into the serial `hidden` buffer, so
+`--prompt-batch` exposes the same hidden state (first values identical, largest difference 6.35e-5 of peak 42.6,
+against a 1e-3 bound), and a 33-token chunk returns its last row (3.73e-5 of peak 43.5). At this split the runner's
+`--draft-model`/`--draft-vocab` loaded and reported the draft and no speculation ran; W4b's `--spec` and automatic
+budget deduction are below (a default-budget run could fail at the draft's 225 MB allocation before the deduction).
+Independent references (RX 580, 2026-11-30): Q-only RoPE within 4.8e-7 (SWA) and 1.8e-6 (full, factors) of peak
+2.3 at pos 5, and 1.4e-4/1.7e-4 at pos 1029; attention span 1023 / ring 1024 at pos 1029 (a wrap) within 2.3e-6; the
+target accessor after an 8-token forward (hidden energy 25996.5; layer 28: 8 kv heads, dim 256, cap 1024; layer 29: 2,
+512, 64 at the test's ctx 64) and the fp16 refusal. **W4a-2b is implemented:** `Gemma4Draft::step(target, token, pos)` composes the one-step pseudocode (the target
+Q6_K embedding * sqrt(2816), the 5632-wide pre-projection, the four blocks with the Q-only RoPE at pos and attention at
+pos-1 over target layers 28/29, the residual/FFN stages and scales, the final norm, the assistant table's first
+`draft_rows()` rows with no softcap, and `nextn.post_projection` as h_next). The independent CPU reference dequantizes
+Q4_0 and Q6_K from their formulas and computes the whole step in double. On the RX 580, 2026-11-30, with the target's
+eight-token prefill (token 818, pos 8, draft-vocab 64): argmax 4/4 and top-5 4 2 48 52 49 both ways; logits within
+6.2e-6 of peak 11.3 and h_next within 8.58e-6 of peak 19.5; the block trace is 0-2 -> target 28 (swa), span 1023, ring
+1024; 3 -> target 29 (full), span 7, ring 0. The 8-token batched hidden is within 6.35e-5 of peak 42.6 against a 1e-3
+bound, and a 33-token chunk within 3.73e-5 of peak 43.5. **W4b is implemented (2026-11-30):** `spec_rows` enlarges the
+SWA ring to `min(ctx, window + max(prompt_batch, T))` and both the serial K/V writer and attention use `L.cap` (the
+batch/blocked paths use the same `ring_`); `--spec N` (T=N+1, at most 4, greedy, needs `--draft-model`) runs the
+sequential verify-first loop, with the chained draft h, the exact-match accept, the bonus, the last-accepted hidden,
+no rejected rows forwarded, and clean stops at EOS/`<turn|>`/`-n`/`--ctx` (a window's bonus at position `ctx` is not
+emitted). The debug flags follow the reference: `--spec-oracle` (all-accepted target continuation), `--spec-corrupt N`,
+`--spec-follow` and `--window-hashes` (logits, hidden and the live SWA K/V row hashes), plus the test-only
+`--spec-no-ring` for the negative control. The oracle/corrupt matrix over 64 greedy tokens is ids/text identical to
+the plain decode for every arm; the 32-token hash traces are 31 rows with 0 differences (oracle and corrupt 0/1/2);
+the C++ `rejection_state_case` compares hidden, logits, every committed full-layer row and every live SWA row after a
+rejection at depths 0/1/2 with the plain baseline (all differences 0) and the next draft step (differences 0); the
+1062-token ring-wrap hand run is ids/text identical for the four speculative arms with 11 rows and 0 hash differences,
+while `--spec-no-ring` (ring = window) differs from the first generated token, and the `ring_write_case` shows the
+attention failure at ring = window (6.99) and the enlarged ring's pass (3.2e-6). The wrap hand run is not in ctest
+(its prefill is about 2.4 minutes an arm); ctest's state coverage is the ctx-64 rejection test and the stop check.
+A stop picked inside a window ends it
+before the next draft row is forwarded: `tools/spec_stop_check.py` (in ctest) shows the chat arm's 106 stop at
+`outv[2]` with the matching 106 draft not forwarded, 44 rows both arms. The three-repeat determinism mirror is
+identical (7 windows, 15 rows). Frozen-baseline parity over 128 and 300 greedy tokens is unchanged (2092 bytes of ids
+each). **W4c is implemented (2026-11-30):** `Gemma4Model::verify_batch` runs the batch graph once with the full n
+(n<=4, --prompt-batch), the all-rows head and the per-row logits/hidden; the runner's `--spec-batched` uses it and
+`--spec-sequential` keeps the W4b mode (the default). The batched verify's ids/text are identical to the plain decode
+for the oracle/corrupt matrix, `-n`/ctx/chat, the 128/300-token runs (the space prompt; 888/2092 B) and the
+1062-token wrap (the benchmark prompt's 300-token run is 1542 B); the batched per-row logits/hidden match the plain
+for 31/31 rows, the C++ `batched_verify_case` compares the accepted hidden/logits, every committed full/SWA row and
+the next draft at depths 0/1/2 (0 differences), and the new `draft-ring-hash`/`verify-ring-hash` trace matches the
+plain at the wrap's 4 shared accepted positions (0 differences) and at 8/8 in the 32-token oracle. The n=4 path's per-token attention is safe at ring=window; the blocked path's control
+remains W4b's 1062-token `--spec-no-ring` run. **The measured result is a regression:** RX 580 (RADV POLARIS10,
+8 GiB shared, --prompt-batch 32, expert 4000, 64 tokens, 52.1% acceptance, 3 repeats): two independent sets give
+plain/sequential/batched = 2.55/2.57/2.02 and 2.62/2.56/2.19 tokens/s (15-21% slower; the exact percentage is
+run-dependent on the shared card); the batched verifies 98 rows vs the sequential's 63 (T=4 in 24 windows and T=2 in
+the last) despite a lower per-row cost (about 290-315 vs 380-383 ms). No speed is claimed; `--spec-batched` stays
+opt-in. The two 4 MiB verify buffers are paid by any --prompt-batch run (8 MiB), so the W1 budget figures are 8 MiB
+stale. Sampled acceptance and `--interactive` speculation remain out of scope. The draft's 226 MiB is now reserved
+from the automatic expert budget (the runner loads it before the target; `--expert-vram-mib` still fixes the cache
+budget).
+
 ## W5 — Chat templates and a usable chat CLI
 
 **Outcome.** A `--chat` mode that formats a conversation the way the model expects, so an instruct/reasoning model
@@ -809,6 +1022,32 @@ byte-identical to before; the `ctx` policy is enforced and tested.
 
 **Effort/risk.** Small if hardcoded and verified. Do not start a general Jinja engine without treating it as its own
 large project with its own tests.
+
+**Status (2026-11-30, implemented; awaiting re-review after the three P3 observations).** `src/gemma4_chat.{hpp,cpp}`
+implements the template's text turns as `format(system, turns, add_generation_prompt, enable_thinking, has_system)` plus
+`format_next_turn` and the `next_turn_fits` ctx rule. `has_system` distinguishes a no-system conversation from an
+explicit empty system message: the two render the same with thinking on and differ with thinking off (the empty message
+keeps `<|turn>system\n<turn|>\n`); `--system` given at all, even `--system ""`, sets it. The format was derived from the
+GGUF's own `tokenizer.chat_template` (16,934 bytes, identical to `chat_template.jinja`) and captured from llama.cpp,
+never from this code: the nine strings are `tests/golden/chat_*.txt` (system+user, multi-turn, no-system, empty-system,
+unicode, special markers, and the thinking-off variants) from llama-server's `/apply-template`, and
+`tests/golden/chat_ids.txt` from `llama-tokenize`; the generator is `tools/chat_golden.py` (its header has the exact
+llama-server and llama-tokenize commands). `tests/gemma4_chat_test.cpp` compares the formatter with every golden byte
+for byte, the generation-prompt-off shape, the interactive append, the consecutive-assistant continuation (a
+template-derived expected string; llama-server refuses two trailing assistant messages) and the minja ASCII trim, plus
+the ctx edges; with `STRATA_VK_MODEL` it also compares every string's ids with llama-tokenize (BOS 2, `<|think|>` 98,
+`<|turn>` 105, `<turn|>` 106, `<|tool_response>` 50) and the decode round trip. The runner's `--chat` / `--system` /
+`--no-think` format one user turn; `--interactive` keeps the KV cache and appends `<turn|>\n<|turn>user\n...` plus the
+generation prompt. Chat stops on 106/50 with its own check; `--ignore-eos` remains the logit ban (and bans those ids
+too, with a startup warning). Measured on the RX 580: the one-shot capital prompt (31 tokens, `--no-think --temp 0`)
+answered "The capital of France is **Paris**." in 8 tokens and stopped on 106; the 512-row interactive session at 39
+positions after its first answer, +21 appended tokens (60) and +7 (67) for the second; with `--ctx 40` the second turn
+(21 tokens, 1 remaining) was refused with the counts and the first answer stayed printed. Raw mode is unchanged (golden
+4/4). Limits: text turns only (no tools, images, audio, video or reasoning_content); the consecutive-assistant branch
+is tested against a template-derived string, not a llama.cpp golden (llama-server rejects two or more trailing assistant
+messages); the trim is minja's ASCII-only rule (NBSP, em space and ideographic space kept, probed through
+`/apply-template`); the thought channel is printed when thinking is on; interactive `--stats` prints a session summary
+rather than the W3 phase table. Details: VULKAN.md, "Chat mode (W5)".
 
 ## W6 — Sharded GGUF
 

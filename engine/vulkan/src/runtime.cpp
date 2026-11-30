@@ -19,6 +19,18 @@ void check(VkResult result, const char* what) {
     }
 }
 
+// A sequence records its dispatches with one fresh descriptor set each (a kernel's own set would be overwritten by
+// the next dispatch recorded with it) and frees them all at sequence_end.  Gemma 4's batched prefill records 3n+17
+// sets in layer 0's dense sequence - n embedding rows, qk_rope and attention for each of the n tokens, and the
+// layer's fixed projections - so a 256-row chunk, the declared capacity (kBatchRowsMax), records 785 sets (measured
+// on the RX 580) and 3,636 storage buffers; every other layer's sequence records about 2n+17.  The pool used to hold
+// 512 sets, which is n <= 165 for that layer (3*165+17 = 512), so a chunk of 166 rows or more failed with
+// VK_ERROR_OUT_OF_POOL_MEMORY.  2048 sets hold two such layers (785 + 529) if a later graph records one sequence
+// across more than a layer, and the descriptors are the second ceiling: 3,636 of 8,192 at 256 rows, about 6,760 for
+// two layers, and the rope dispatch's eight bindings a token are what makes 8,192 the tighter of the two limits.
+constexpr uint32_t kSequenceSets = 2048;
+constexpr uint32_t kSequenceDescriptors = 8192;
+
 void full_barrier(VkCommandBuffer cmd) {
     VkMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -153,7 +165,7 @@ void Buffer::upload(const void* data, VkDeviceSize bytes, VkDeviceSize offset) {
     device_->submit_and_wait(cmd);
 }
 
-void Buffer::download(void* dst, VkDeviceSize bytes, VkDeviceSize offset) {
+void Buffer::download(void* dst, VkDeviceSize bytes, VkDeviceSize offset) const {
     if (bytes == 0) {
         return;
     }
@@ -263,6 +275,7 @@ void Device::destroy() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
     }
+    sequence_in_flight_ = false;   // vkDeviceWaitIdle covered any asynchronously submitted sequence
     if (timestamps_ != VK_NULL_HANDLE) {
         vkDestroyQueryPool(device_, timestamps_, nullptr);
         timestamps_ = VK_NULL_HANDLE;
@@ -594,6 +607,11 @@ Kernel Device::create_kernel(const uint32_t* spirv, size_t words, uint32_t bindi
 }
 
 VkCommandBuffer Device::begin_once() {
+    if (sequence_in_flight_) {
+        throw std::runtime_error(
+            "vk::Device::begin_once: the previous sequence was submitted asynchronously and has not been waited; "
+            "call sequence_wait first");
+    }
     check(vkResetCommandBuffer(command_buffer_, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo info{};
     info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -661,14 +679,19 @@ void Device::sequence_begin() {
     if (sequence_open_) {
         throw std::runtime_error("vk::Device::sequence_begin: a sequence is already open");
     }
+    if (sequence_in_flight_) {
+        throw std::runtime_error(
+            "vk::Device::sequence_begin: the previous sequence was submitted asynchronously and has not been waited; "
+            "call sequence_wait first");
+    }
     if (sequence_pool_ == VK_NULL_HANDLE) {
         VkDescriptorPoolSize pool_size{};
         pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_size.descriptorCount = 8192;
+        pool_size.descriptorCount = kSequenceDescriptors;
         VkDescriptorPoolCreateInfo pool_info{};
         pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        pool_info.maxSets = 512;
+        pool_info.maxSets = kSequenceSets;
         pool_info.poolSizeCount = 1;
         pool_info.pPoolSizes = &pool_size;
         check(vkCreateDescriptorPool(device_, &pool_info, nullptr, &sequence_pool_), "vkCreateDescriptorPool");
@@ -685,7 +708,13 @@ void Device::sequence_dispatch(const Kernel& kernel, const std::vector<const Buf
         throw std::runtime_error("vk::Device::sequence_dispatch: no sequence is open");
     }
     // A fresh set: the sequence can run the same kernel over different buffers, and a kernel's own set would be
-    // overwritten by the next dispatch recorded with it.
+    // overwritten by the next dispatch recorded with it.  The pool's limit is reported as itself rather than as
+    // VK_ERROR_OUT_OF_POOL_MEMORY, which says nothing about which sequence or how far over it went.
+    if (sequence_sets_.size() >= kSequenceSets) {
+        throw std::runtime_error("vk::Device::sequence_dispatch: this sequence already holds " +
+                                 std::to_string(sequence_sets_.size()) +
+                                 " descriptor sets, the pool's limit (kSequenceSets); end the sequence or raise it");
+    }
     VkDescriptorSetAllocateInfo allocate_info{};
     allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     allocate_info.descriptorPool = sequence_pool_;
@@ -725,8 +754,34 @@ void Device::sequence_end() {
     if (!sequence_open_) {
         throw std::runtime_error("vk::Device::sequence_end: no sequence is open");
     }
+    sequence_end_async();   // the same end and submit the asynchronous pair makes...
+    sequence_wait();        // ...with the fence waited at once, so the sets are freed here
+}
+
+void Device::sequence_end_async() {
+    if (!sequence_open_) {
+        throw std::runtime_error("vk::Device::sequence_end_async: no sequence is open");
+    }
+    if (sequence_in_flight_) {
+        throw std::runtime_error("vk::Device::sequence_end_async: a sequence is already in flight");
+    }
     sequence_open_ = false;
-    submit_and_wait(command_buffer_);   // the sets are in use until here, so they are freed after it
+    check(vkEndCommandBuffer(command_buffer_), "vkEndCommandBuffer");
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &command_buffer_;
+    check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+    check(vkQueueSubmit(queue_, 1, &submit, fence_), "vkQueueSubmit");
+    sequence_in_flight_ = true;
+}
+
+void Device::sequence_wait() {
+    if (!sequence_in_flight_) {
+        throw std::runtime_error("vk::Device::sequence_wait: no asynchronously submitted sequence is in flight");
+    }
+    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    sequence_in_flight_ = false;
     if (!sequence_sets_.empty()) {
         check(vkFreeDescriptorSets(device_, sequence_pool_, static_cast<uint32_t>(sequence_sets_.size()),
                                    sequence_sets_.data()),

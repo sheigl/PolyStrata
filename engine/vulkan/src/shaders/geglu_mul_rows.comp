@@ -1,0 +1,30 @@
+// geglu_mul_rows.comp - geglu_mul.comp over a sub-range of its buffers: out[base + i] = gelu_tanh(gate[base + i]) *
+// up[base + i], for i below n.
+//
+// The grouped MoE keeps every compact row's gate and up projection in one buffer each, in expert-sorted order
+// ([rr][e_ff]), and a group's rows are a run inside them.  geglu_mul.comp starts at 0, so this variant adds the run's
+// base instead of making the group's output its own buffer.  The formula is geglu_mul.comp's, unchanged:
+//
+//   0.5*g*(1 + tanh(sqrt(2/pi) * (g + 0.044715*g^3))) * up,   sqrt(2/pi) = 0.7978845608028654
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer G { float gate[]; };
+layout(binding = 1) readonly buffer U { float up[]; };
+layout(binding = 2) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n;      // values in the run
+    uint base;   // the run's first value in every buffer
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    const uint at = pc.base + i;
+    const float g = gate[at];
+    result[at] = 0.5 * g * (1.0 + tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * up[at];
+}

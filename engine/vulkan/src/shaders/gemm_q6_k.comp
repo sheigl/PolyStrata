@@ -1,0 +1,114 @@
+// gemm_q6_k.comp - one row of GGUF Q6_K weights against a batch of fp32 vectors.
+//
+// matvec_q6_k's row staging and block decode, turned into a grouped GEMM: the row is staged in shared memory once and
+// every token of the batch is dotted against that copy, so a prompt batch reads the row from the card once instead of
+// once a token.  The tokens are batched in groups of eight with one transposed reduction a group (see gemm_q4_k.comp
+// for why), the decode of a block is reused by all eight, and one output's arithmetic is the matvec's.  The tied
+// output head is this shape too: it asks only the last prompt token, so its n_tokens is 1.
+//
+// A Q6_K super-block is 210 bytes for 256 values: 128 bytes of low nibbles, 64 bytes of the values' high two bits, 16
+// signed byte scales (one a 16-value group) and a half scale.  ggml's dequantize_row_q6_K walks the block in two
+// 128-value halves; in each, value l (0..31) takes ql[l]'s low nibble and bits 0-1 of qh[l], value l+32 takes
+// ql[l+32]'s low nibble and bits 2-3, value l+64 ql[l]'s high nibble and bits 4-5, value l+96 ql[l+32]'s high nibble
+// and bits 6-7, each minus 32 times d * scale[l/16].  The block is 210 bytes, so a row's start is not 4-byte aligned
+// and the staging shifts by the row's byte offset.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 473u;
+
+const uint TOKENS = 8u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { float x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;      // workgroups on x: the weight rows this dispatch computes
+    uint k;         // values a row
+    uint row0;      // the first row of the weight buffer this dispatch reads
+    uint x_base;    // token 0's first input value
+    uint x_stride;  // values between tokens in the input
+    uint y_base;    // token 0's first output value
+    uint y_stride;  // values between tokens in the output
+    uint n_tokens;  // the batch
+} pc;
+
+shared float red[64 * TOKENS];
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const bool live = gl_WorkGroupID.x < pc.rows;
+    const uint blocks = pc.k / 256u;
+    const uint row_bytes = blocks * 210u;
+    const uint row_off = row * row_bytes;
+    const uint shift = row_off & 3u;
+    const uint uints = (row_bytes + shift + 3u) / 4u;
+
+    if (live) {
+        for (uint i = lid; i < uints; i += 64u) {
+            sh[i] = w[(row_off >> 2) + i];
+        }
+    }
+    barrier();
+
+    const uint hf = lid >> 5u;   // 0: values 0..127 of a super-block, 1: 128..255
+    const uint l = lid & 31u;
+    for (uint g = 0u; g < pc.n_tokens; g += TOKENS) {
+        const uint nt = pc.n_tokens - g < TOKENS ? pc.n_tokens - g : TOKENS;
+        float acc[TOKENS];
+        for (uint t = 0u; t < TOKENS; ++t) {
+            acc[t] = 0.0;
+        }
+        if (live) {
+            for (uint b = 0u; b < blocks; ++b) {
+                const uint off = b * 210u + shift;
+                const float d = unpackHalf2x16(sbyte(off + 208u) | (sbyte(off + 209u) << 8)).x;
+                const uint ql = off + hf * 64u;
+                const uint qh = off + 128u + hf * 32u;
+                const uint sc = off + 192u + hf * 8u;
+                const int is = int(l / 16u);
+                const uint ql0 = sbyte(ql + l);
+                const uint ql1 = sbyte(ql + 32u + l);
+                const uint qh0 = sbyte(qh + l);
+                const int q1 = int((ql0 & 0xFu) | (((qh0 >> 0u) & 3u) << 4)) - 32;
+                const int q2 = int((ql1 & 0xFu) | (((qh0 >> 2u) & 3u) << 4)) - 32;
+                const int q3 = int((ql0 >> 4u) | (((qh0 >> 4u) & 3u) << 4)) - 32;
+                const int q4 = int((ql1 >> 4u) | (((qh0 >> 6u) & 3u) << 4)) - 32;
+                const int w1 = int(int(sbyte(sc + uint(is)) << 24) >> 24);
+                const int w2 = int(int(sbyte(sc + uint(is) + 2u) << 24) >> 24);
+                const int w3 = int(int(sbyte(sc + uint(is) + 4u) << 24) >> 24);
+                const int w4 = int(int(sbyte(sc + uint(is) + 6u) << 24) >> 24);
+                for (uint t = 0u; t < TOKENS; ++t) {
+                    if (t < nt) {
+                        const uint base = pc.x_base + (g + t) * pc.x_stride + b * 256u + hf * 128u;
+                        acc[t] += d * (float(w1) * float(q1) * x[base + l] + float(w2) * float(q2) * x[base + 32u + l] +
+                                       float(w3) * float(q3) * x[base + 64u + l] +
+                                       float(w4) * float(q4) * x[base + 96u + l]);
+                    }
+                }
+            }
+        }
+        for (uint t = 0u; t < TOKENS; ++t) {
+            red[lid * TOKENS + t] = t < nt ? acc[t] : 0.0;
+        }
+        barrier();
+        if (lid < nt) {
+            float total = 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                total += red[i * TOKENS + lid];
+            }
+            if (live) {
+                y[pc.y_base + (g + lid) * pc.y_stride + gl_WorkGroupID.x] = total;
+            }
+        }
+        barrier();
+    }
+}

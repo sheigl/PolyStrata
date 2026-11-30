@@ -50,7 +50,7 @@ public:
     // Copy bytes in.  A host-visible buffer is written directly; a device-local one goes through a staging
     // buffer and a transfer command that is waited for.
     void upload(const void* data, VkDeviceSize bytes, VkDeviceSize offset = 0);
-    void download(void* dst, VkDeviceSize bytes, VkDeviceSize offset = 0);
+    void download(void* dst, VkDeviceSize bytes, VkDeviceSize offset = 0) const;
 
     // The persistent mapping of a host-visible buffer, nullptr otherwise.
     void* mapped() const { return mapped_; }
@@ -136,6 +136,13 @@ public:
 
     // Many dispatches in one submission: begin, record as many as belong together, end and wait.  A layer's graph
     // is one sequence: `dispatch` submits and waits every call, which costs about as much as a small kernel.
+    //
+    // `sequence_end_async` ends and submits without waiting, so the host can do work while the device runs the
+    // sequence; `sequence_wait` waits for that submission's fence and releases the sequence's descriptor sets.  The
+    // pair is the same submission `sequence_end` makes, with the wait left to the caller; it is still one submission
+    // in flight at a time (the command buffer, its fence and its sets are reused), so a caller must not begin another
+    // sequence, dispatch or download before `sequence_wait`.  The default path is unchanged: `sequence_end` is
+    // `sequence_end_async` followed by `sequence_wait`, with no extra Vulkan call.
     void sequence_begin();
     void sequence_dispatch(const Kernel& kernel, const std::vector<const Buffer*>& buffers, const void* push,
                            uint32_t push_bytes, uint32_t groups_x, uint32_t groups_y = 1, uint32_t groups_z = 1);
@@ -151,6 +158,8 @@ public:
     void sequence_copy(const Buffer& src, VkDeviceSize src_offset, const Buffer& dst, VkDeviceSize dst_offset,
                        VkDeviceSize bytes);
     void sequence_end();
+    void sequence_end_async();
+    void sequence_wait();
 
 private:
     friend class Buffer;
@@ -176,6 +185,9 @@ private:
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
     bool sequence_open_ = false;
+    // True between `sequence_end_async` and `sequence_wait`: the command buffer, its fence and the sequence's
+    // descriptor sets are in use by the device, so nothing may reset or reuse them until the fence has been waited.
+    bool sequence_in_flight_ = false;
     // A kernel has one descriptor set, so a sequence that runs the same kernel twice over different buffers needs a
     // fresh set per dispatch; these are allocated from this pool and freed when the sequence's work is done.
     VkDescriptorPool sequence_pool_ = VK_NULL_HANDLE;

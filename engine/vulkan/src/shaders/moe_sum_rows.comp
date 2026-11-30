@@ -1,0 +1,40 @@
+// moe_sum_rows.comp - the experts' weighted sum for every token of a batch, in each token's own top-k order:
+// y[row][i] = sum_k wts[row][k] * ys[row][k][i].
+//
+// The grouped MoE scatters each compact row's down output to its token's original route slot first
+// (scatter_rows.comp, place[row] = token * n_used + slot), so `ys` already lies in [token][n_used][n_embd] and this
+// sum walks k in the token's own top-k order - never in the expert-sorted order the GEMMs ran in.  That is the
+// reference's moe_sum: `for k in 0..n_used: acc += w[first + k] * x[(first + k) * n + i]`
+// (engine/src/poly/kernels.cu:1431-1439), with the same operation order and fp32 accumulation as moe_sum.comp, which
+// this replaces for a batch so the whole batch is one dispatch instead of one a token.
+//
+// One workgroup covers 256 values of one token's row: grid (ceil(n / 256), rows), the token on the y axis.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer YS { float ys[]; };
+layout(binding = 1) readonly buffer WT { float wts[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;       // values in a token's row (n_embd)
+    uint n_used;  // experts a token routes to
+    uint rows;    // tokens in the batch (grid.y; checked so a mis-sized dispatch writes nothing)
+} pc;
+
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) {
+        return;
+    }
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) {
+        return;
+    }
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.n_used; ++k) {
+        acc += wts[row * pc.n_used + k] * ys[(row * pc.n_used + k) * pc.n + i];
+    }
+    y[row * pc.n + i] = acc;
+}

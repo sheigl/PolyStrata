@@ -1,0 +1,7 @@
+<|turn>system
+You are a helpful assistant.<turn|>
+<|turn>user
+What is the capital of France?<turn|>
+<|turn>model
+<|channel>thought
+<channel|>

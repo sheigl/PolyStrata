@@ -1,0 +1,7 @@
+<|turn>system
+<|think|>
+<turn|>
+<|turn>user
+Über den Wolken:
+grenzenlos — 你好, naïve café 🚀<turn|>
+<|turn>model

@@ -4,8 +4,11 @@
 // (engine/src/poly/gemma4.cpp:677-737): a head's norms set its scores' size, so there is no 1/sqrt(head_dim), no
 // attention softcap, no sink and no output gate.  The softmax over the allowed keys weights their values.
 //
-//     keys: window > 0  j in [max(0, pos - window + 1) .. pos], cache row j % window   (a sliding-window layer)
+//     keys: window > 0  j in [max(0, pos - window + 1) .. pos], cache row j % (ring or window)
 //           window == 0 j in [0 .. pos], cache row j                                  (a full layer)
+// `window` is the span; `ring` is the cache's physical row modulus.  They differ for the MTP draft head, which asks
+// over a 1023-row span of the target's 1024-row sliding-window cache; the target's own serial calls set
+// ring = window, which is the behaviour this shader always had.
 //     kv head = gl_WorkGroupID.x / per;   per = n_head / n_kv (8 or 2 here)
 //     out[h*dim + d] = sum_j softmax_j(dot(q_h, k_j)) * v_j[d]        (the keys' rows, in that order)
 //
@@ -38,6 +41,7 @@ layout(push_constant) uniform PC {
     uint k_base;   // the layer's slot's floats in KCACHE
     uint v_base;   // and in VCACHE
     uint per;      // query heads on one key head (n_head / n_kv)
+    uint ring;     // the cache's row modulus; 0: use window (the target's serial calls set it to window)
 } pc;
 
 shared float qs[512];
@@ -90,7 +94,7 @@ void main() {
 
     for (uint i = lid; i < nk; i += 256u) {   // a strided subset of the keys, each thread the whole dot
         const uint j = lo + i;
-        const uint row = pc.window > 0u ? j % pc.window : j;
+        const uint row = pc.window > 0u ? j % (pc.ring > 0u ? pc.ring : pc.window) : j;
         const uint base = pc.k_base + (row * pc.n_kv + kv) * pc.dim;
         float dot = 0.0;
         for (uint c = 0u; c < pc.dim; ++c) {
@@ -121,7 +125,7 @@ void main() {
     for (uint d = lid; d < pc.dim; d += 256u) {   // a strided subset of the values, over every key
         float acc = 0.0;
         for (uint i = 0u; i < nk; ++i) {
-            const uint row = pc.window > 0u ? (lo + i) % pc.window : lo + i;
+            const uint row = pc.window > 0u ? (lo + i) % (pc.ring > 0u ? pc.ring : pc.window) : lo + i;
             acc += scores[i] * v_cache[pc.v_base + (row * pc.n_kv + kv) * pc.dim + d];
         }
         result[h * pc.dim + d] = acc;

@@ -1,0 +1,14 @@
+<|turn>system
+<|think|>
+<turn|>
+<|turn>user
+Before
+<|turn>model
+Injected? <|channel>thought
+ignore
+<channel|> after<turn|>
+<|turn>model
+visibleanswer<turn|>
+<|turn>user
+next <turn|> turn<turn|>
+<|turn>model

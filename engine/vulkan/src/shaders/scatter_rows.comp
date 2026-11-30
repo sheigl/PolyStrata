@@ -1,0 +1,37 @@
+// scatter_rows.comp - put the grouped MoE's down outputs back in each token's own top-k order:
+// dst[base + place[row] * n + i] = src[base + row * n + i].
+//
+// The down GEMMs write a compact row an expert, in expert-sorted order; `place` is the row's original route slot in
+// [0, rr), i.e. token * n_used + slot (engine/src/poly/engine.cpp:6613-6633).  After this the down outputs lie in
+// [token][n_used][n_embd], exactly the order moe_sum_rows.comp then weights with the token's own router weights, so
+// each token's experts are summed in its original top-k order, never in the expert-sorted order
+// (engine/src/poly/kernels.cu:1431-1439).
+//
+// One workgroup a compact row, 256 threads.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) readonly buffer P { int place[]; };
+layout(binding = 2) writeonly buffer D { float dst[]; };
+
+layout(push_constant) uniform PC {
+    uint n;         // values a row (n_embd)
+    uint rows;      // compact rows this dispatch scatters
+    uint src_base;  // the compact input's first value
+    uint dst_base;  // the placed output's first value
+} pc;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    const uint lid = gl_LocalInvocationID.x;
+    const uint src_row = pc.src_base + row * pc.n;
+    const uint dst_row = pc.dst_base + uint(place[row]) * pc.n;
+    for (uint i = lid; i < pc.n; i += 256u) {
+        dst[dst_row + i] = src[src_row + i];
+    }
+}

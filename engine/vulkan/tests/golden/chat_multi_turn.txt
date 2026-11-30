@@ -1,0 +1,10 @@
+<|turn>system
+<|think|>
+You are a concise assistant.<turn|>
+<|turn>user
+Hello!<turn|>
+<|turn>model
+Hi! How can I help?<turn|>
+<|turn>user
+Tell me a short joke.<turn|>
+<|turn>model

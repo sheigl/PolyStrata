@@ -1,0 +1,120 @@
+// gemm_q5_0.comp - one row of GGUF Q5_0 weights against a batch of fp32 vectors.
+//
+// matvec_q5_0's row staging and block decode, turned into a grouped GEMM: the row is copied into shared memory once
+// (coalesced loads) and every token of the batch is dotted against that copy, so a prompt batch reads the row from the
+// card once instead of once a token.  The tokens are batched in groups of eight with one transposed reduction a group
+// (see gemm_q4_k.comp for why), the decode of a block is reused by all eight, and one output's arithmetic is the
+// matvec's.
+//
+// A Q5_0 block is 22 bytes for 32 values: a half scale, 4 bytes of the values' high bits (one bit a value) and 16
+// bytes of low nibbles.  Value j (j < 16) is the low nibble of qs[j] with high bit j; value j + 16 is the high nibble
+// with high bit j + 16; both are shifted by -16, as ggml's dequantize_row_q5_0 does.  The shared array is sized by
+// specialization constant 0 to the row's words plus a word of slack.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 396u;
+
+const uint TOKENS = 8u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;      // workgroups on x: the weight rows this dispatch computes
+    uint k;         // values a row
+    uint row0;      // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;    // token 0's first input value
+    uint x_stride;  // values between tokens in the input
+    uint y_base;    // token 0's first output value
+    uint y_stride;  // values between tokens in the output
+    uint n_tokens;  // the batch
+} pc;
+
+shared float red[64 * TOKENS];
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+// Four bytes at an offset that is not necessarily 4-byte aligned, from shared memory.
+uint sword(uint off) {
+    const uint shift = (off & 3u) << 3;
+    const uint lo = sh[off >> 2] >> shift;
+    const uint hi = shift == 0u ? 0u : (sh[(off >> 2) + 1u] << (32u - shift));
+    return lo | hi;
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const bool live = gl_WorkGroupID.x < pc.rows;
+    const uint blocks = pc.k / 32u;
+    const uint row_off = row * (blocks * 22u);
+    const uint uints = (blocks * 22u + 3u) / 4u;
+
+    if (live) {
+        for (uint i = lid; i < uints; i += 64u) {
+            sh[i] = w[(row_off >> 2) + i];
+        }
+    }
+    barrier();
+
+    for (uint g = 0u; g < pc.n_tokens; g += TOKENS) {
+        const uint nt = pc.n_tokens - g < TOKENS ? pc.n_tokens - g : TOKENS;
+        float acc[TOKENS];
+        for (uint t = 0u; t < TOKENS; ++t) {
+            acc[t] = 0.0;
+        }
+        if (live) {
+            for (uint b = lid; b < blocks; b += 64u) {
+                const uint off = b * 22u;
+                const float df = unpackHalf2x16(sbyte(off) | (sbyte(off + 1u) << 8)).x;
+                const uint qh = sbyte(off + 2u) | (sbyte(off + 3u) << 8) | (sbyte(off + 4u) << 16) |
+                                (sbyte(off + 5u) << 24);
+                const uint qb = off + 6u;
+                for (uint t = 0u; t < TOKENS; ++t) {
+                    if (t < nt) {
+                        const uint xb = pc.x_base + (g + t) * pc.x_stride + b * 32u;
+                        float sum = 0.0;
+                        for (uint k4 = 0u; k4 < 4u; ++k4) {
+                            const uint base = k4 * 4u;   // the low half's values base .. base+3
+                            const uint q0 = sbyte(qb + base + 0u);
+                            const uint q1 = sbyte(qb + base + 1u);
+                            const uint q2 = sbyte(qb + base + 2u);
+                            const uint q3 = sbyte(qb + base + 3u);
+                            const vec4 lo = x[(xb + base) >> 2];
+                            const vec4 hi = x[(xb + 16u + base) >> 2];
+                            sum += float(int((q0 & 0xFu) | (((qh >> (base + 0u)) & 1u) << 4)) - 16) * lo.x;
+                            sum += float(int((q1 & 0xFu) | (((qh >> (base + 1u)) & 1u) << 4)) - 16) * lo.y;
+                            sum += float(int((q2 & 0xFu) | (((qh >> (base + 2u)) & 1u) << 4)) - 16) * lo.z;
+                            sum += float(int((q3 & 0xFu) | (((qh >> (base + 3u)) & 1u) << 4)) - 16) * lo.w;
+                            sum += float(int((q0 >> 4) | (((qh >> (16u + base + 0u)) & 1u) << 4)) - 16) * hi.x;
+                            sum += float(int((q1 >> 4) | (((qh >> (16u + base + 1u)) & 1u) << 4)) - 16) * hi.y;
+                            sum += float(int((q2 >> 4) | (((qh >> (16u + base + 2u)) & 1u) << 4)) - 16) * hi.z;
+                            sum += float(int((q3 >> 4) | (((qh >> (16u + base + 3u)) & 1u) << 4)) - 16) * hi.w;
+                        }
+                        acc[t] += df * sum;
+                    }
+                }
+            }
+        }
+        for (uint t = 0u; t < TOKENS; ++t) {
+            red[lid * TOKENS + t] = t < nt ? acc[t] : 0.0;
+        }
+        barrier();
+        if (lid < nt) {
+            float total = 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                total += red[i * TOKENS + lid];
+            }
+            if (live) {
+                y[pc.y_base + (g + lid) * pc.y_stride + gl_WorkGroupID.x] = total;
+            }
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,5 @@
+<|turn>user
+Hello.<turn|>
+<|turn>model
+<|channel>thought
+<channel|>

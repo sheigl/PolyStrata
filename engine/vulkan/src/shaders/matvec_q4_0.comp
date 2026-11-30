@@ -1,0 +1,102 @@
+// matvec_q4_0.comp - one row of GGUF Q4_0 weights against one fp32 vector: y[row] = dot(W[row], x).
+//
+// A Q4_0 block is 18 bytes for 32 values: a half scale and 16 bytes of packed nibbles.  Value j (j < 16) is the low
+// nibble of qs[j] minus 8, value j + 16 is the high nibble minus 8, and both are multiplied by the scale, exactly as
+// ggml's dequantize_row_q4_0 does.  Q4_0 is not Q4_K: 32 values in 18 bytes against 256 in 144, a half scale with no
+// minimum, and a -8 offset against Q4_K's 6-bit scales and 4-bit values.
+//
+// One workgroup handles one row; it stages the row in shared memory with coalesced loads, as the Q8_0 and Q5_0
+// kernels do (a lane's own 18-byte block would split cache lines).  The shared array is sized by specialization
+// constant 0 to the row's words, so a 1024-value row does not take an 8192-value row's shared memory.  Rows must be
+// a multiple of 64 values, which keeps every row's byte offset a multiple of 4 (18 * k / 32 is).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint SH_UINTS = 1152u;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint k;
+    uint row0;    // the first row of the weight buffer this dispatch reads (an expert's slice)
+    uint x_base;  // the first value of the input vector (an expert's slice of a stacked input)
+    uint y_base;  // where this dispatch's rows start in the output
+} pc;
+
+shared float red[64];
+shared uint sh[SH_UINTS];
+
+uint sbyte(uint off) {
+    return (sh[off >> 2] >> ((off & 3u) << 3)) & 0xFFu;
+}
+
+// Four bytes at an offset that is not necessarily 4-byte aligned, from shared memory.
+uint sword(uint off) {
+    const uint shift = (off & 3u) << 3;
+    const uint lo = sh[off >> 2] >> shift;
+    const uint hi = shift == 0u ? 0u : (sh[(off >> 2) + 1u] << (32u - shift));
+    return lo | hi;
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const bool live = gl_WorkGroupID.x < pc.rows;
+    const uint blocks = pc.k / 32u;
+    const uint row_off = row * (blocks * 18u);
+    const uint uints = (blocks * 18u + 3u) / 4u;
+
+    if (live) {
+        for (uint i = lid; i < uints; i += 64u) {
+            sh[i] = w[(row_off >> 2) + i];
+        }
+    }
+    barrier();
+
+    float sum = 0.0;
+    if (live) {
+        for (uint b = lid; b < blocks; b += 64u) {
+            const uint off = b * 18u;
+            const float d = unpackHalf2x16(sbyte(off) | (sbyte(off + 1u) << 8)).x;
+            const uint qb = off + 2u;
+            const uint xb = pc.x_base + b * 32u;
+            float acc = 0.0;
+            for (uint g = 0u; g < 4u; ++g) {
+                const uint base = g * 4u;   // the low half's values base .. base+3
+                const uint q0 = sbyte(qb + base + 0u);
+                const uint q1 = sbyte(qb + base + 1u);
+                const uint q2 = sbyte(qb + base + 2u);
+                const uint q3 = sbyte(qb + base + 3u);
+                const vec4 lo = x[(xb + base) >> 2];
+                const vec4 hi = x[(xb + 16u + base) >> 2];
+                acc += float(int(q0 & 0xFu) - 8) * lo.x;
+                acc += float(int(q1 & 0xFu) - 8) * lo.y;
+                acc += float(int(q2 & 0xFu) - 8) * lo.z;
+                acc += float(int(q3 & 0xFu) - 8) * lo.w;
+                acc += float(int(q0 >> 4) - 8) * hi.x;
+                acc += float(int(q1 >> 4) - 8) * hi.y;
+                acc += float(int(q2 >> 4) - 8) * hi.z;
+                acc += float(int(q3 >> 4) - 8) * hi.w;
+            }
+            sum += d * acc;
+        }
+    }
+
+    red[lid] = sum;
+    barrier();
+    if (lid < 4u) {
+        float t = 0.0;
+        for (uint i = 0u; i < 16u; ++i) {
+            t += red[lid * 16u + i];
+        }
+        red[lid] = t;
+    }
+    barrier();
+    if (live && lid == 0u) {
+        y[pc.y_base + gl_WorkGroupID.x] = red[0] + red[1] + red[2] + red[3];
+    }
+}

@@ -1,0 +1,41 @@
+// gather_rows.comp - one row of the grouped MoE's input: out[row] = x[tok[row]].
+//
+// A prompt batch's MoE rows are sorted by expert, so a group's rows are not contiguous in the batch's token-major
+// expert input (xn2b, [token][n_embd]).  This gathers each compact row's token row into a contiguous compact buffer
+// in that sorted order, so the existing grouped GEMMs (gemm_*.comp) can run over the group with their ordinary
+// x_base/x_stride: one expert's gate/up reads its weight row once for all of the group's rows.  The alternative, an
+// index buffer inside every gemm_*.comp, would have meant five more shaders and a second copy of each block decoder;
+// the gather is one pass of rr * n_embd floats a layer (about 2.9 MB at 32 rows), against the gigabytes of expert
+// weights those GEMMs read.
+//
+// One workgroup a compact row, 256 threads.  `tok` is the host-built table of each compact row's token, bound as
+// ints; `x_stride` is the token-major input's row width and `x_base` its first value, `out_base` where this dispatch's
+// first row starts in the output.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer T { int tok[]; };
+layout(binding = 2) writeonly buffer O { float out_v[]; };
+
+layout(push_constant) uniform PC {
+    uint n;         // values a row
+    uint x_stride;  // values between tokens in the input
+    uint rows;      // compact rows this dispatch gathers
+    uint x_base;    // the input's first value
+    uint out_base;  // where row 0's output starts
+} pc;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    const uint lid = gl_LocalInvocationID.x;
+    const uint src = pc.x_base + uint(tok[row]) * pc.x_stride;
+    const uint dst = pc.out_base + row * pc.n;
+    for (uint i = lid; i < pc.n; i += 256u) {
+        out_v[dst + i] = x[src + i];
+    }
+}

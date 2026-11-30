@@ -1,0 +1,89 @@
+// q_rope.comp - one draft block's Q per-head RMS norm and NEOX rotation, in place; it stores no K/V.
+//
+// The Q half of qk_rope.comp, for the MTP draft head: the draft has no K/V cache of its own and attends the target's
+// committed rows, so its queries must be normed and turned without writing a cache.  The formula is the target's:
+//
+//     inv = rsqrt(mean(x[i]^2 over all dim) + eps)
+//     xr[i] = x[i] * inv * q_norm[i]
+//     theta_scale = pow(rope_base, -2 / n_rot)
+//     turn  = pos * pow(theta_scale, j);   theta = has_factors ? turn / factors[j] : turn
+//     y[j]           = x0 * cos(theta) - x1 * sin(theta)     with x0 = xr[j], x1 = xr[j + n_rot/2]
+//     y[j + n_rot/2] = x0 * sin(theta) + x1 * cos(theta)
+//
+// Values at or past n_rot are normed and not turned.  A full layer's factors are its 64 ones and 192 1e30 values, so
+// the angle is divided by them and those pairs stand still (Gemma 4's proportional RoPE); a sliding-window block has
+// no factors.  One workgroup a head, 256 threads, one thread a pair; the q buffer is [n_head][dim].
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) buffer Q { float q[]; };
+layout(binding = 1) readonly buffer QNORM { float q_norm[]; };
+layout(binding = 2) readonly buffer FACTORS { float factors[]; };   // a dummy when has_factors = 0
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint n_rot;
+    uint pos;
+    uint has_factors;
+    float eps;
+    float rope_base;
+} pc;
+
+shared float xs[512];
+shared float ys[512];
+shared float part[256];
+
+// The sum over the workgroup, broadcast to every thread.  The leading barrier lets the previous reduction's last
+// read of part[0] finish before this one overwrites it.
+float block_sum(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] += part[gl_LocalInvocationID.x + stride];
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x;
+
+    for (uint i = lid; i < pc.dim; i += 256u) {
+        xs[i] = q[h * pc.dim + i];
+    }
+    barrier();
+
+    float ss = 0.0;
+    for (uint i = lid; i < pc.dim; i += 256u) {
+        ss += xs[i] * xs[i];
+    }
+    const float inv = inversesqrt(block_sum(ss) / float(pc.dim) + pc.eps);
+
+    const uint pair = pc.n_rot >> 1u;
+    const float theta_scale = pc.n_rot > 0u ? pow(pc.rope_base, -2.0 / float(pc.n_rot)) : 1.0;
+    for (uint i = lid; i < pc.dim; i += 256u) {   // at or past n_rot: the norm, no turn
+        if (i >= pc.n_rot) {
+            ys[i] = xs[i] * inv * q_norm[i];
+        }
+    }
+    for (uint j = lid; j < pair; j += 256u) {   // one thread a pair, both of its values
+        const float turn = float(pc.pos) * pow(theta_scale, float(j));
+        const float theta = pc.has_factors != 0u ? turn / factors[j] : turn;
+        const float x0 = xs[j] * inv * q_norm[j];
+        const float x1 = xs[j + pair] * inv * q_norm[j + pair];
+        const float c = cos(theta);
+        const float s = sin(theta);
+        ys[j] = x0 * c - x1 * s;
+        ys[j + pair] = x0 * s + x1 * c;
+    }
+    barrier();
+
+    for (uint i = lid; i < pc.dim; i += 256u) {
+        q[h * pc.dim + i] = ys[i];
+    }
+}

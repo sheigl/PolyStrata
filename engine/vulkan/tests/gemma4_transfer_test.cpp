@@ -11,6 +11,9 @@
 // copy -> dispatch      a copy followed immediately, in the same sequence, by a scale.comp dispatch that reads exactly
 //                       the bytes the copy wrote: the barrier sequence_copy records between them is what makes that
 //                       read the new values, and the dispatch's own writes are checked against a host multiply.
+// async end + wait      W3 step 2's sequence_end_async/sequence_wait: the host does unrelated work while the copy is in
+//                       flight, the destination is checked after the wait, and sequence_begin during the flight and
+//                       sequence_wait with nothing in flight are both refused.
 // errors                a copy outside a sequence throws, as sequence_dispatch does; so do a length and an offset that
 //                       are not multiples of 4 (VkBufferCopy's own rule) and a copy that runs past a buffer's end.
 //
@@ -181,6 +184,48 @@ bool test_device_to_host(Device& device) {
     return ok;
 }
 
+// W3 step 2: the asynchronous pair.  The copy is submitted without a wait, the host spins through work that touches
+// neither buffer, the fence is waited, and the destination holds exactly the source bytes (the rest its sentinel).
+bool test_async_sequence(Device& device) {
+    const uint32_t src_off = 16, dst_off = 64, bytes = 2056;
+    Buffer hs = source_host(device, kBytes);
+    Buffer dd = sentinel_device(device, kBytes);
+
+    device.sequence_begin();
+    device.sequence_copy(hs, src_off, dd, dst_off, bytes);
+    device.sequence_end_async();
+
+    volatile uint64_t host_work = 0;
+    for (uint32_t i = 0; i < 100000; ++i) host_work += i;
+
+    bool begin_refused = false;
+    try {
+        device.sequence_begin();
+    } catch (const std::exception& error) {
+        std::printf("sequence_begin during the flight refused: %s\n", error.what());
+        begin_refused = true;
+    }
+    device.sequence_wait();
+
+    bool wait_refused = false;
+    try {
+        device.sequence_wait();
+    } catch (const std::exception& error) {
+        std::printf("sequence_wait with nothing in flight refused: %s\n", error.what());
+        wait_refused = true;
+    }
+
+    std::vector<uint8_t> got(kBytes);
+    dd.download(got.data(), kBytes);
+    const bool copied = check_bytes("async sequence", got, [&](uint32_t i) {
+        return (i >= dst_off && i < dst_off + bytes) ? source_byte(src_off + (i - dst_off)) : sentinel_byte(i);
+    });
+    const bool ok = copied && begin_refused && wait_refused;
+    std::printf("sequence async end/wait             %u bytes with host work in between %s\n", bytes,
+                ok ? "PASSED" : "FAILED");
+    return ok;
+}
+
 // A copy, then immediately in the same sequence a dispatch that reads the copied bytes.  scale.comp reads `n` floats
 // from the binding's start, so the copy lands at byte 16 (word 4) and the dispatch covers words 0..67: the copy's own
 // 64 floats are words 4..67, and words 0..3 are four zeros the same dispatch scales.
@@ -282,6 +327,7 @@ int main(int argc, char** argv) {
     ok = test_host_to_device(*device) && ok;
     ok = test_device_chain(*device) && ok;
     ok = test_device_to_host(*device) && ok;
+    ok = test_async_sequence(*device) && ok;
     ok = test_copy_then_dispatch(*device) && ok;
     ok = test_errors(*device) && ok;
 
