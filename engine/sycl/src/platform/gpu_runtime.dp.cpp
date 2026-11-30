@@ -13,6 +13,7 @@
 // Copies take plain malloc'd host pointers as well as USM ones, as CUDA does: a side that is not USM goes through a USM
 // host staging buffer.
 #include "strata/gpu/runtime.hpp"
+#include "poly/stream.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -165,6 +166,12 @@ Error do_memset(void* p, int value, size_t bytes, Stream s) {
 }
 
 }  // namespace
+
+/// the queue behind a stream handle (poly/stream.hpp): the kernel layer launches on it
+sycl::queue& queue_for(void* stream) {
+    ensure();
+    return queue_of(static_cast<Stream>(stream));
+}
 
 // ---- caps
 

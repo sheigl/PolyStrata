@@ -714,3 +714,36 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)
   endif()
 endif()
+
+# --- strata-poly on SYCL: the shared host in src/poly, this tree's device runtime, its kernel layer -----------------
+# Include order is load-bearing here and the reason this target does not use strata_includes: sycl_compat must come
+# first (its cuda_runtime.h is where the shared host's CUDA names resolve), then STRATA_ROOT/include, whose
+# strata/kernels/native_mmvq.hpp the poly host was written against, and only then this tree's include/, whose copy of
+# that header (the ESIMD/DPAS variants the strata engine uses) would hide it.  Metal has no strata/kernels directory,
+# which is why only this backend has to say it.
+#
+# The host files are the ones metal/CMakeLists.txt's strata-poly target compiles, so the two backends run the same
+# sources; the kernel layer is src/poly/{kernels,unported}.dp.cpp.
+add_executable(strata-poly-sycl
+  ${STRATA_ROOT}/src/poly/main.cpp ${STRATA_ROOT}/src/poly/engine.cpp ${STRATA_ROOT}/src/poly/qwen35.cpp
+  ${STRATA_ROOT}/src/poly/gemma4.cpp ${STRATA_ROOT}/src/poly/lfm2moe.cpp ${STRATA_ROOT}/src/poly/glm5next.cpp
+  ${STRATA_ROOT}/src/poly/deepseek4.cpp ${STRATA_ROOT}/src/poly/flint.cpp ${STRATA_ROOT}/src/poly/kolibri1.cpp
+  ${STRATA_ROOT}/src/poly/inkling2.cpp ${STRATA_ROOT}/src/poly/inkling2_pictures.cpp
+  ${STRATA_ROOT}/src/poly/cpu_experts.cpp ${STRATA_ROOT}/src/poly/spill.cpp ${STRATA_ROOT}/src/poly/expert_card.cpp ${STRATA_ROOT}/src/poly/laguna.cpp
+  ${STRATA_ROOT}/src/platform/memory.cpp
+  ${STRATA_ROOT}/src/core/conversation_memory.cpp ${STRATA_ROOT}/src/core/conversation_file.cpp
+  ${STRATA_ROOT}/src/spec/draft_policy.cpp ${STRATA_ROOT}/src/spec/suffix_drafter.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/gpu_runtime.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/unported.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_stubs.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_kernels.dp.cpp)
+target_include_directories(strata-poly-sycl PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/sycl_compat
+  ${STRATA_ROOT}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${STRATA_ROOT}/src/poly
+  ${STRATA_ROOT}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)   # poly/stream.hpp
+target_link_libraries(strata-poly-sycl PRIVATE Threads::Threads strata_quant strata_kernels_cpu strata_core strata_spec)

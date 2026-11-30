@@ -1,0 +1,267 @@
+// sycl/src/poly/kernels.dp.cpp - the strata::poly kernels the SYCL build has, so far.
+//
+// The contract is engine/include/strata/poly/kernels.hpp; the arithmetic follows engine/src/poly/kernels.cu, which is
+// what the CUDA and HIP builds run and what the host's own tests compare against.  These are first versions: correct,
+// not tuned.  A call this file does not define is in unported.dp.cpp and says so.
+//
+// gemv_*: kernels.cu's gemv_kernel gives an output o of token t the row
+//   y[t * n_out + o] = sum_i w[o * n_in + i] * x[(t * (n_out / rows_per_x) + o / rows_per_x) * n_in + i]
+// so the input row a token reads depends on the output group, and rows_per_x == n_out is the plain product.
+#include "strata/poly/kernels.hpp"
+
+#include "poly/stream.hpp"
+#include "strata/gpu/runtime.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace strata::poly {
+namespace {
+
+inline sycl::queue& q_of(void* stream) { return gpu::queue_for(stream); }
+
+inline float bf16_to_float(uint16_t h) {
+    const uint32_t bits = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+template <typename W, bool BF16> void gemv_impl(const W* w, const float* x, float* y, int n_in, int n_out,
+                                             int rows_per_x, int rows, void* stream) {
+    if (n_in <= 0 || n_out <= 0 || rows <= 0) return;
+    const int groups = rows_per_x > 0 ? (n_out + rows_per_x - 1) / rows_per_x : n_out;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<2>((size_t) n_out, (size_t) rows), [=](sycl::id<2> id) {
+        const size_t o = id[0], t = id[1];
+        const W* wr = w + o * (size_t) n_in;
+        const float* xr = x + (t * (size_t) groups + o / (size_t) rows_per_x) * (size_t) n_in;
+        float acc = 0.0f;
+        for (int i = 0; i < n_in; ++i) {
+            const float wv = BF16 ? bf16_to_float((uint16_t) wr[i]) : (float) wr[i];
+            acc += wv * xr[i];
+        }
+        y[t * (size_t) n_out + o] = acc;
+    });
+}
+
+}  // namespace
+
+// ---- blas handles (there is no cuBLAS here; gemm_f32 below runs on the handle's stream)
+
+namespace {
+struct BlasImpl {
+    void* stream = nullptr;
+};
+}  // namespace
+
+void* blas_create(void* stream) {
+    auto* b = new BlasImpl();
+    b->stream = stream;
+    return b;
+}
+
+void blas_destroy(void* blas) { delete static_cast<BlasImpl*>(blas); }
+
+// ---- gemv
+
+void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
+    gemv_impl<float, false>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+}
+
+void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows,
+               void* stream) {
+    gemv_impl<uint16_t, true>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+}
+
+void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
+               int n_out2, int rows, void* stream) {
+    if (type == 1) {
+        gemv_bf16((const uint16_t*) w1, x, y1, n_in, n_out1, n_out1, rows, stream);
+        gemv_bf16((const uint16_t*) w2, x, y2, n_in, n_out2, n_out2, rows, stream);
+    } else {
+        gemv_f32((const float*) w1, x, y1, n_in, n_out1, n_out1, rows, stream);
+        gemv_f32((const float*) w2, x, y2, n_in, n_out2, n_out2, rows, stream);
+    }
+}
+
+void gemv_set(const float* const* w, const float* const* x, float* const* y, const int* n_out, int count, int n_in,
+              int rows, void* stream) {
+    for (int m = 0; m < count; ++m) {
+        gemv_f32(w[m], x[m], y[m], n_in, n_out[m], n_out[m], rows, stream);
+    }
+}
+
+// ---- gemm (a batch of gemv: the same arithmetic, and the same order of sums, as gemv_f32)
+void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows) {
+    void* stream = blas ? static_cast<BlasImpl*>(blas)->stream : nullptr;
+    gemv_f32(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+}
+
+void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) { out[id] = bf16_to_float(w[id]); });
+}
+
+// ---- norms
+
+int sum_threads(int n) {
+    int t = 32;
+    while (t < n && t < 256) t *= 2;
+    return t;
+}
+
+namespace {
+
+// one work-group of 32 lanes a row: the lanes sum a lane's own run, then a shuffle, as the CUDA blocks do
+void rms_norm_impl(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    const int stride = y_stride > 0 ? y_stride : n;
+    // one work-group of 32 a row, as a 1-D range: a sub-group is the fastest-varying dimension, and a 2-D local
+    // range of (32, 1) would make it one work-item wide, so the shuffle below would never complete
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+        const int lane = (int) it.get_local_id(0);
+        const size_t row = it.get_global_id(0) / 32;
+        const sycl::sub_group sg = it.get_sub_group();
+        const float* xr = x + row * (size_t) n;
+        float s = 0.0f;
+        for (int i = lane; i < n; i += 32) s += xr[i] * xr[i];
+        for (int off = 16; off > 0; off >>= 1) s += sycl::shift_group_left(sg, s, off);
+        const float scale = 1.0f / sycl::sqrt(s / (float) n + eps);
+        float* yr = y + row * (size_t) stride;
+        for (int i = lane; i < n; i += 32) {
+            const float v = xr[i] * scale;
+            yr[i] = w ? v * w[i] : v;
+        }
+    });
+}
+
+}  // namespace
+
+void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride) {
+    rms_norm_impl(x, w, y, n, rows, eps, stream, y_stride);
+}
+
+void rms_norm_many(const float* const* x, const float* const* w, float* const* y, int count, int n, int rows, float eps,
+                   void* stream) {
+    for (int c = 0; c < count; ++c) rms_norm_impl(x[c], w[c], y[c], n, rows, eps, stream, 0);
+}
+
+void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    // one work-group of 32 a row, as a 1-D range: a sub-group is the fastest-varying dimension, and a 2-D local
+    // range of (32, 1) would make it one work-item wide, so the shuffle below would never complete
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+        const int lane = (int) it.get_local_id(0);
+        const size_t row = it.get_global_id(0) / 32;
+        const sycl::sub_group sg = it.get_sub_group();
+        const float* xr = x + row * (size_t) n;
+        float s = 0.0f, ss = 0.0f;
+        for (int i = lane; i < n; i += 32) {
+            s += xr[i];
+            ss += xr[i] * xr[i];
+        }
+        s += sycl::reduce_over_group(sg, s, sycl::plus<float>());
+        ss += sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const float mean = s / (float) n;
+        const float var = ss / (float) n - mean * mean;
+        const float scale = 1.0f / sycl::sqrt(var + eps);
+        float* yr = y + row * (size_t) n;
+        for (int i = lane; i < n; i += 32) {
+            float v = (xr[i] - mean) * scale;
+            if (w) v *= w[i];
+            if (b) v += b[i];
+            yr[i] = v;
+        }
+    });
+}
+
+// ---- elementwise and copies
+
+void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
+    if (n <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        acc[id] = add ? acc[id] + x[id] * a : x[id] * a;
+    });
+}
+
+void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream) {
+    sycl::queue& q = q_of(stream);
+    if (n0 > 0) q.memcpy(y0, x0, (size_t) n0 * 4);
+    if (n1 > 0) q.memcpy(y1, x1, (size_t) n1 * 4);
+}
+
+void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
+           void* stream) {
+    sycl::queue& q = q_of(stream);
+    if (n0 > 0) q.memcpy(y0, x0, (size_t) n0 * 4);
+    if (n1 > 0) q.memcpy(y1, x1, (size_t) n1 * 4);
+    if (n2 > 0) q.memcpy(y2, x2, (size_t) n2 * 4);
+}
+
+
+
+void scale_rows(float* y, int64_t ld, int width, int rows, const int32_t* place, const float* factor, bool divide,
+                void* stream) {
+    if (width <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<2>((size_t) width, (size_t) rows), [=](sycl::id<2> id) {
+        const int r = (int) id[1];
+        const float f = factor[r];
+        if (f == 1.0f) return;
+        const int64_t row = place ? place[r] : r;
+        float& v = y[row * ld + id[0]];
+        v = divide ? v / f : v * f;
+    });
+}
+
+void guard_half_sums(float* x, int64_t ld, int width, int rows, float* factor, void* stream) {
+    if (width <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>((size_t) rows), [=](sycl::id<1> id) {
+        const int r = (int) id;
+        float* row = x + (int64_t) r * ld;
+        float sum = 0.0f;
+        for (int i = 0; i < width; ++i) sum += std::fabs(row[i]);
+        float f = 1.0f;
+        while (sum / f > 60000.0f) f *= 2.0f;
+        if (f != 1.0f) {
+            for (int i = 0; i < width; ++i) row[i] /= f;
+        }
+        factor[r] = f;
+    });
+}
+
+// ---- activations and gates
+
+void softcap(float* x, size_t n, float cap, void* stream) {
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) { x[id] = cap * sycl::tanh(x[id] / cap); });
+}
+
+
+
+// ---- mixture of experts
+
+void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<2>((size_t) n, (size_t) rows), [=](sycl::id<2> id) {
+        const size_t i = id[0], t = id[1];
+        float s = acc[t * (size_t) n + i];
+        for (int k = 0; k < n_used; ++k) {
+            s += w[t * (size_t) n_used + k] * x[(t * (size_t) n_used + k) * (size_t) n + i];
+        }
+        acc[t * (size_t) n + i] = s;
+    });
+}
+
+}  // namespace strata::poly
