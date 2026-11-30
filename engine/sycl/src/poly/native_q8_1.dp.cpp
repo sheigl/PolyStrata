@@ -12,6 +12,7 @@
 //
 // One work-group of 32 is one block: the maximum and the sum are the warp's, in the same order (the CUDA kernel's
 // warp_max and warp_sum), so the bytes match its output.
+#include "poly/q8_1_blocks.hpp"   // finite_half(), to_half(), the block layout
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "poly/stream.hpp"
@@ -27,45 +28,13 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int kQ8K = 32;              // values a block
-constexpr size_t kBlockBytes = 36;    // half2 ds + 32 int8 codes, as Q81Block
-constexpr float kHalfMax = 65504.0f;
+constexpr int kQ8K = poly::kQ8K;
+constexpr size_t kBlockBytes = poly::kQ8BlockBytes;
+using poly::finite_half;
+using poly::put_ds;
+using poly::q8_1_code;
 
 inline sycl::queue& q_of(void* stream) { return gpu::queue_for(stream); }
-
-/// the largest finite half either way, as q8_1_finite() clamps it
-inline float finite_half(float v) {
-    return std::fabs(v) > kHalfMax ? std::copysign(kHalfMax, v) : v;
-}
-
-/// float to half, round to nearest even, as __float2half() does
-inline uint16_t to_half(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, 4);
-    const uint16_t sign = (uint16_t) ((x >> 16) & 0x8000u);
-    int exp = (int) ((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x7FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return sign;                 // underflows to zero
-        mant |= 0x800000u;                          // subnormal half
-        const int shift = 14 - exp;
-        uint32_t m = mant >> shift;
-        const uint32_t rem = mant & ((1u << shift) - 1u);
-        const uint32_t half_way = 1u << (shift - 1);
-        if (rem > half_way || (rem == half_way && (m & 1u))) ++m;
-        return (uint16_t) (sign | (uint16_t) m);
-    }
-    if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
-    uint32_t m = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
-        if (++m == 0x400u) {
-            m = 0;
-            if (++exp >= 31) return (uint16_t) (sign | 0x7C00u);
-        }
-    }
-    return (uint16_t) (sign | (uint16_t) (exp << 10) | (uint16_t) m);
-}
 
 }  // namespace
 
@@ -90,6 +59,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
         const float amax = sycl::reduce_over_group(sg, sycl::fabs(xi), sycl::maximum<float>());
         const float sum = sycl::reduce_over_group(sg, xi, sycl::plus<float>());
         const float d = finite_half(amax / 127.0f);
+        // the rule with sycl::round (half away from zero) rather than std::round through the host header
         int8_t code = 0;
         if (amax != 0.0f) {
             const float v = sycl::round(xi / d);
@@ -97,12 +67,7 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
         }
         uint8_t* blk = y + (size_t) (i / kQ8K) * kBlockBytes;
         blk[4 + lane] = (uint8_t) code;
-        if (lane == 0) {
-            const uint16_t dh = to_half(finite_half(d));
-            const uint16_t sh = to_half(finite_half(sum));
-            std::memcpy(blk + 0, &dh, 2);
-            std::memcpy(blk + 2, &sh, 2);
-        }
+        if (lane == 0) put_ds(blk, d, sum);
     });
 }
 

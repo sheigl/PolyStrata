@@ -13,15 +13,18 @@
 // and then, with a norm output, rms_norm() of out[0].  The CUDA build keeps the whole row in registers and sums it in
 // a warp/block tree; here one work-group of 32 holds a row and sums it with reduce_over_group, so the coefficients
 // agree to float rounding, not always to the last bit.
-#include "inkling2_kernels.hpp"   // InkStates and the mix declarations
+#include "inkling2_kernels.hpp"   // InkStates, the mix and norm declarations
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
+#include "poly/q8_1_blocks.hpp"
 #include "poly/stream.hpp"
 #include "strata/gpu/runtime.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace strata::poly {
@@ -36,6 +39,14 @@ constexpr int kMaxQueries = 4;  // kQueries
 /// copied into the launch the way CUDA copies a kernel's parameter block.
 struct MixOuts {
     float* p[kMaxQueries] = {};
+};
+
+/// The 1-to-3 inputs a fused norm takes: pointers as launch arguments, for the same reason.
+struct Ptrs3 {
+    const float* x[3] = {};
+    const float* w[3] = {};
+    float* y[3] = {};
+    void* q[3] = {};
 };
 
 }  // namespace
@@ -113,11 +124,77 @@ void ink_mix_many(const InkStates& states, const float* const* query, int n_quer
 
 void ink_mix_norm(const InkStates& states, const float* query, int n_query, float* const* out, int n_embd, int rows,
                   const float* norm_w, float* norm_out, float eps, void* stream, void* q8, bool ffn) {
-    if (q8 || ffn) throw std::invalid_argument("SYCL ink_mix_norm: the quantized norm (native_quantize_q8_1)");
+    if (ffn) throw std::invalid_argument("SYCL ink_mix_norm: the ffn (add) norm");
     ink_mix(states, query, n_query, out, n_embd, rows, stream);
-    if (!norm_out) return;
+    if (!norm_out) {
+        if (q8) throw std::invalid_argument("ink_mix_norm: a quantized norm needs a norm output");
+        return;
+    }
     if (!out[0]) throw std::invalid_argument("ink_mix_norm: a norm output needs out[0]");
-    rms_norm(out[0], norm_w, norm_out, n_embd, rows, eps, stream);
+    if (q8) {
+        ink_norm_many_q8_rows(&out[0], &norm_w, &norm_out, &q8, 1, n_embd, rows, eps, stream);
+    } else {
+        rms_norm(out[0], norm_w, norm_out, n_embd, rows, eps, stream);
+    }
+}
+
+
+// ---- the fused norms: rms_norm of 1 to 3 inputs, each also quantized into its q8_1 blocks
+//
+// ink_norm_many_q8_kernel's arithmetic: y = x * (1/sqrt(mean(x^2) + eps)) * w, and q8_put() of every 32 values of y -
+// a block's amax and raw sum over the block, d, the codes, then ds.  One work-group of 32 holds a (row, input); a lane
+// takes i = block * 32 + lane, so the group's 32 values are one q8_1 block, as a warp is in the CUDA kernel.
+void ink_norm_many_q8_rows(const float* const* x, const float* const* w, float* const* y, void* const* q8, int count,
+                           int n, int rows, float eps, void* stream) {
+    if (count < 1 || count > 3 || n % 32 != 0) throw std::invalid_argument("ink_norm_many_q8: 1 to 3 rows of 32k");
+    if (rows <= 0) return;
+    Ptrs3 p;
+    for (int j = 0; j < count; ++j) {
+        p.x[j] = x[j];
+        p.w[j] = w ? w[j] : nullptr;
+        p.y[j] = y[j];
+        p.q[j] = q8[j];
+    }
+    const int blocks = n / 32;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::nd_range<1>((size_t) rows * (size_t) count * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int flat = (int) (it.get_global_id(0) / 32);
+        const int c = flat % count, row = flat / count;
+        const float* xr = p.x[c] + (size_t) row * (size_t) n;
+        const float* wr = p.w[c];
+        float* yr = p.y[c] + (size_t) row * (size_t) n;
+        uint8_t* qr = static_cast<uint8_t*>(p.q[c]) + (size_t) row * (size_t) blocks * 36;
+
+        float ss = 0.0f;
+        for (int i = lane; i < n; i += 32) ss += xr[i] * xr[i];
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const float scale = 1.0f / sycl::sqrt(ss / (float) n + eps);
+
+        for (int b = 0; b < blocks; ++b) {
+            const int i = b * 32 + lane;
+            const float v = xr[i];
+            const float yy = wr ? v * scale * wr[i] : v * scale;
+            yr[i] = yy;
+            const float amax = sycl::reduce_over_group(sg, sycl::fabs(yy), sycl::maximum<float>());
+            const float sum = sycl::reduce_over_group(sg, yy, sycl::plus<float>());
+            const float d = finite_half(amax / 127.0f);
+            int8_t code = 0;
+            if (amax != 0.0f) {
+                const float t = sycl::round(yy / d);
+                code = (int8_t) (t > 127.0f ? 127.0f : t < -127.0f ? -127.0f : t);
+            }
+            uint8_t* blk = qr + (size_t) b * kQ8BlockBytes;
+            blk[4 + lane] = (uint8_t) code;
+            if (lane == 0) put_ds(blk, d, sum);
+        }
+    });
+}
+
+void ink_norm_many_q8(const float* const* x, const float* const* w, float* const* y, void* const* q8, int count, int n,
+                      float eps, void* stream) {
+    ink_norm_many_q8_rows(x, w, y, q8, count, n, 1, eps, stream);
 }
 
 }  // namespace strata::poly

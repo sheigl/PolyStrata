@@ -640,6 +640,89 @@ int main() {
         check(worst_sum < 2e-3, "native_quantize_q8_1 block sum (s)", worst_sum);
     }
 
+
+    // ---- ink_norm_many_q8_rows: rms_norm of 2 inputs, each also quantized into q8_1 blocks
+    {
+        const int n = 128, rows = 2, count = 2;
+        const float eps = 1e-6f;
+        std::vector<float> x[count], w[count];
+        for (int c = 0; c < count; ++c) {
+            x[c].resize((size_t) rows * n);
+            w[c].resize(n);
+            for (auto& v : x[c]) v = ndist(rng);
+            for (auto& v : w[c]) v = 0.5f + std::fabs(ndist(rng));
+        }
+        const size_t blocks = (size_t) rows * (n / 32);
+        std::vector<float> y[count];
+        std::vector<uint8_t> q[count];
+        std::unique_ptr<Dev<float>> dx[count], dw[count], dy[count];
+        std::unique_ptr<Dev<uint8_t>> dq[count];
+        const float* xp[count];
+        const float* wp[count];
+        float* yp[count];
+        void* qp[count];
+        for (int c = 0; c < count; ++c) {
+            y[c].assign((size_t) rows * n, -1);
+            q[c].assign(blocks * 36, 0xAA);
+            dx[c] = std::make_unique<Dev<float>>(x[c].size());
+            dw[c] = std::make_unique<Dev<float>>(w[c].size());
+            dy[c] = std::make_unique<Dev<float>>(y[c].size());
+            dq[c] = std::make_unique<Dev<uint8_t>>(q[c].size());
+            dx[c]->in(x[c]);
+            dw[c]->in(w[c]);
+            dy[c]->in(y[c]);
+            dq[c]->in(q[c]);
+            xp[c] = dx[c]->get();
+            wp[c] = dw[c]->get();
+            yp[c] = dy[c]->get();
+            qp[c] = dq[c]->get();
+        }
+        ink_norm_many_q8_rows(xp, wp, yp, qp, count, n, rows, eps, nullptr);
+
+        double worst_y = 0;
+        bool q8_ok = true;
+        for (int c = 0; c < count; ++c) {
+            dy[c]->out(y[c]);
+            dq[c]->out(q[c]);
+            for (int r = 0; r < rows; ++r) {
+                double ss = 0;
+                for (int i = 0; i < n; ++i) {
+                    const double v = x[c][(size_t) r * n + i];
+                    ss += v * v;
+                }
+                const double scale = 1.0 / std::sqrt(ss / n + eps);
+                std::vector<float> yr(n);
+                for (int i = 0; i < n; ++i) {
+                    const double ref = x[c][(size_t) r * n + i] * scale * w[c][i];
+                    worst_y = std::max(worst_y, std::fabs(ref - y[c][(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
+                    yr[i] = (float) ref;
+                }
+                for (int b = 0; b < n / 32; ++b) {
+                    float amax = 0.0f, sum = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        amax = std::max(amax, std::fabs(yr[(size_t) b * 32 + i]));
+                        sum += yr[(size_t) b * 32 + i];
+                    }
+                    const float d = amax / 127.0f;
+                    const uint8_t* blk = q[c].data() + ((size_t) r * (n / 32) + b) * 36;
+                    uint16_t dh;
+                    std::memcpy(&dh, blk + 0, 2);
+                    if (dh != f2h(d)) q8_ok = false;
+                    for (int i = 0; i < 32; ++i) {
+                        int want = 0;
+                        if (amax != 0.0f) {
+                            const float v = std::round(yr[(size_t) b * 32 + i] / d);
+                            want = (int) (v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v);
+                        }
+                        if ((int) (int8_t) blk[4 + i] != want) q8_ok = false;
+                    }
+                }
+            }
+        }
+        check(worst_y < 2e-6, "ink_norm_many_q8_rows norm (2 inputs, 2 rows)", worst_y);
+        check(q8_ok, "ink_norm_many_q8_rows q8_1 blocks");
+    }
+
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
