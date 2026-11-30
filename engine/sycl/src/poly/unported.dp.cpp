@@ -71,10 +71,6 @@ void merge_attn_piece(float* acc_out, float* acc_ml, const float* piece_out, con
 size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) { unported("attend_split_floats"); }
 void attend_int8(const float* q, KvInt8 q8, KvInt8 k, KvInt8 v, int64_t pos, int rows, float* score, int chunk, float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window, int ring, bool whole, const long long* at, int room) { unported("attend_int8"); }
 void attend_int8_mixed(const float* q, KvInt8 q8, KvInt8 k, const uint16_t* v_h, int64_t pos, int rows, float* score, int chunk, float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window, int ring, bool whole, const long long* at, int room) { unported("attend_int8_mixed"); }
-void likeliest(const float* logits, int n, Likeliest* out, void* stream) { unported("likeliest"); }
-void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) { unported("likeliest_rows"); }
-void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) { unported("mul_sigmoid"); }
-void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) { unported("mul_softplus"); }
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream, float* snap, size_t stride, unsigned snaps) { unported("conv4_silu"); }
 void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream, float* snap, size_t stride, unsigned snaps) { unported("shortconv"); }
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream, float* snap, size_t stride, unsigned snaps) { unported("gdn_step"); }

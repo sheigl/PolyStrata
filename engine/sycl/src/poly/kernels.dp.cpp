@@ -373,4 +373,69 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     });
 }
 
+
+// ---- sampling's two numbers: the likeliest token and the softmax's probability of it
+//
+// likeliest_kernel: the largest logit, the smallest index it has, and 1 / sum of exp(v - max) over the logits more
+// than 20 below it (so a row of -infinities keeps a finite sum wherever it can).
+void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int row = (int) (it.get_global_id(0) / 32);
+        const float* x = logits + (size_t) row * (size_t) n;
+        float mx = -INFINITY;
+        int at = n;
+        for (int i = lane; i < n; i += 32)
+            if (x[i] > mx) {
+                mx = x[i];
+                at = i;
+            }
+        // the largest, and the smallest index that has it: the same tie-break as the kernel's min(at, ...)
+        for (int o = 16; o > 0; o >>= 1) {
+            const float m2 = sycl::permute_group_by_xor(sg, mx, o);
+            const int a2 = sycl::permute_group_by_xor(sg, at, o);
+            if (m2 > mx || (m2 == mx && a2 < at)) {
+                mx = m2;
+                at = a2;
+            }
+        }
+        float sum = 0.0f;
+        for (int i = lane; i < n; i += 32)
+            if (x[i] > mx - 20.0f) sum += sycl::exp(x[i] - mx);
+        sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+        if (lane == 0) {
+            out[row].token = at < n ? at : 0;
+            out[row].prob = 1.0f / sum;
+        }
+    });
+}
+
+void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
+    likeliest_rows(logits, n, 1, out, stream);
+}
+
+// ---- the sampler's gates
+void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>((size_t) rows * (size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0] % (size_t) n, r = id[0] / (size_t) n;
+        const float gv = g[r * (size_t) g_stride + (one_gate ? 0 : i)];
+        acc[id[0]] *= 1.0f / (1.0f + sycl::exp(-gv));
+    });
+}
+
+void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>((size_t) rows * (size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0] % (size_t) n, r = id[0] / (size_t) n;
+        const float gv = g[r * (size_t) g_stride + (one_gate ? 0 : i)];
+        acc[id[0]] *= gv > 20.0f ? gv : sycl::log1p(sycl::exp(gv));
+    });
+}
+
 }  // namespace strata::poly
