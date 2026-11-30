@@ -10,11 +10,20 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from strata_cli.launch import cmd, settings as S
-from strata_cli.launch.runner import cards_for_launch
-from strata_cli.launch.screens import flow_for
 from strata_control import gpu_fit as G
-from tests.terminal.launch_support import HW_12, Home, catalog
+
+# The launch screens need the optional `textual` package. The pure gpu_fit tests (GpuFitMixes) do not: they run either
+# way. Without textual the launch-dependent class is skipped rather than failing the whole module import.
+try:
+    from strata_cli.launch import cmd, settings as S
+    from strata_cli.launch.runner import cards_for_launch
+    from strata_cli.launch.screens import flow_for
+    from tests.terminal.launch_support import HW_12, Home, catalog
+    _HAVE_LAUNCH = True
+except ImportError as _launch_error:
+    cmd = S = cards_for_launch = flow_for = None
+    HW_12 = Home = catalog = None
+    _HAVE_LAUNCH = False
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -58,6 +67,12 @@ class GpuFitMixes(unittest.TestCase):
         self.assertEqual(G.pick_vendor([NV_5060TI, AMD_R9700], "hip"), "amd")          # the installed engine decides
         self.assertEqual(G.pick_vendor([NV_5060TI, AMD_R9700], "cuda"), "nvidia")
 
+    def test_vulkan_spans_vendors_and_chooses_no_vendor(self):
+        """W9 step 3: Vulkan is explicit opt-in; no vendor is mapped, so the run config's --device must name the card."""
+        self.assertIsNone(G.vendor_of_backend("vulkan"))
+        self.assertIsNone(G.pick_vendor([NV_5060TI, AMD_R9700], "vulkan"))
+        self.assertIsNone(G.pick_vendor([NV_5060TI, AMD_R9700], "vk"))
+
     def test_a_card_that_names_no_make_is_left_alone(self):
         r = G.options(44.0, 62.0, [{"index": 0, "name": "A", "vram_gb": 16, "usable": True}, {"index": 1, "name": "B", "vram_gb": 16, "usable": True}])
         self.assertEqual([o["key"] for o in r["options"]][:2], ["single", "split"])
@@ -83,6 +98,7 @@ class GpuFitMixes(unittest.TestCase):
         self.assertIn("one model at a time", G.SECOND_MODEL_SENTENCE)
 
 
+@unittest.skipUnless(_HAVE_LAUNCH, "the launch screens need the Terminal's textual package")
 class LaunchMix(unittest.TestCase):
     def setUp(self):
         self.home = Home().__enter__()

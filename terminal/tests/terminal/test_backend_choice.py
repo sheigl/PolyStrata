@@ -21,8 +21,17 @@ class SavedChoice(unittest.TestCase):
         return {"STRATA_SETTINGS_FILE": str(Path(d) / "settings.json")}
 
     def test_names_people_type(self):
-        self.assertEqual([ec.clean_backend_name(x) for x in ("Intel", "nvidia", "AMD", "sycl", "arc", "toaster", "")],
-                         ["sycl", "cuda", "hip", "sycl", "sycl", "", ""])
+        self.assertEqual([ec.clean_backend_name(x) for x in ("Intel", "nvidia", "AMD", "sycl", "arc", "vulkan", "vk", "toaster", "")],
+                         ["sycl", "cuda", "hip", "sycl", "sycl", "vulkan", "vulkan", "", ""])
+
+    def test_a_saved_vulkan_choice_is_kept_because_it_spans_vendors(self):
+        """W9 step 3: no single make has to match a saved Vulkan choice; it is still only used because the person asked."""
+        with tempfile.TemporaryDirectory() as d:
+            env = self.env(d)
+            with mock.patch.object(ec, "gpu_makes_present", lambda: {"cuda"}):
+                ec.save_backend("vulkan", env)
+                self.assertEqual(ec.saved_backend(env), "vulkan")
+                self.assertEqual(ec.detect_backend(env), ("vulkan", "saved choice"))
 
     def test_a_saved_choice_decides_and_keeps_the_other_settings(self):
         with tempfile.TemporaryDirectory() as d:

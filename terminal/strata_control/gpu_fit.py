@@ -42,6 +42,8 @@ def _round1(x: float) -> float:
 # across vendors, and two models at once, one per vendor, is not supported yet. So the cards offered for running and splitting are the
 # ones the engine can drive; a better card of the other vendor is mentioned in one plain line (recommend, never force).
 BACKEND_VENDOR = {"cuda": "nvidia", "hip": "amd", "sycl": "intel", "metal": "apple"}
+# Vulkan is the one backend that spans vendors and it is explicit opt-in: no vendor is mapped for it, pick_vendor returns
+# None, and the caller must use the card the run config's --device names (no automatic vendor choice, no vendor filter).
 VENDOR_NAME = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "apple": "Apple"}
 SECOND_MODEL_SENTENCE = ("Running two models at the same time, one on each make of graphics card, is not supported yet. "
                          "Strata runs one model at a time on the cards of one make.")
@@ -58,7 +60,10 @@ def _vendor(card: dict) -> str | None:
 
 def pick_vendor(cards: list[dict], backend: str | None = None) -> str | None:
     """The make of card the engine drives: the installed (or detected) engine's, else the only make among the cards that count; with more
-    than one make, NVIDIA (the engine setup picks first), else the make of the card with the most memory. None: no card names a make."""
+    than one make, NVIDIA (the engine setup picks first), else the make of the card with the most memory. None: no card names a make.
+    Vulkan returns None too: it spans vendors, is explicit opt-in, and its card comes from the run config's --device."""
+    if str(backend or "").strip().lower() in ("vulkan", "vk"):
+        return None
     named = vendor_of_backend(backend)
     if named:
         return named

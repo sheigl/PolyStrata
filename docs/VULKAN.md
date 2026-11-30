@@ -1103,6 +1103,128 @@ wrap's next-read ring rows are checked by the new `verify-ring-hash` trace, and 
 W4b's. A future step could test a larger T or a batched expert path; on this card, at T=4 and 52.1% acceptance, the
 batched verify should stay off.
 
+### W9 step 1: the resident `--serve` protocol
+
+W9's prerequisite is the resident protocol the server already speaks to an engine started as `[exe, "--serve", ...]`
+(`terminal/serve/server.py:944-947`), not the setup or Terminal plumbing (Steps 2-5, not in this tree). This step adds
+`--version` and `--serve` to the Vulkan runner and the protocol tests; the one-shot CLI is unchanged.
+
+**The protocol.** stdout carries only these lines; every diagnostic and the model-load banner stay on stderr.
+
+```
+INFO backend=vulkan ctx=<ctx> kv=<fp32|fp16> layers=<n> experts=<n> vocab=<n> draft=<0|1>
+READY <ctx> stop
+GEN <max_new>[ key=value ...] <id,id,...>
+T <id>                       one line per emitted token, flushed
+DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>    finish: stop|length|cancel
+STOP                         abort the current generation (DONE ... cancel)
+QUIT                         exit 0
+ERR <message>                a malformed request; no DONE follows
+```
+
+The INFO/READY handshake follows server.py:874-982, the GEN line its `GEN <max_new>[ key=value ...] <ids>` shape
+(server.py:2705-2745), and the DONE's first six fields are what `_parse_done` reads (server.py:1381-1400).
+`READY ... stop` advertises STOP (`can_stop`); the server serializes requests and sends one at a time. The sampling
+keys are temperature, top_p, top_k, min_p and seed. The server's `penalty_repeat`, `penalty_freq`,
+`penalty_present`, `penalty_last_n` and `turn_at` are accepted and ignored: this port's sampler has no penalties (a
+one-time stderr note says so) and keeps no turn checkpoints. The protocol defaults are greedy (temperature 0, top_p
+1, top_k 0, min_p 0) because the server omits temperature for a greedy request; the CLI's one-shot
+`--temp`/`--top-k`/`--top-p`/`--min-p` do not apply to `--serve`. An unknown GEN key is `ERR`, not a guess.
+
+**The generation.** The prompt ids are prefilled from position 0 with the same chunked `--prompt-batch` path as the
+one-shot (a final chunk below 32 rows runs the per-token path); the last row's logits draw the first token. Each
+emitted token is a `T` line; the engine stops on the tokenizer's stop ids with `finish=stop` (the stop token is not
+emitted) and at `max_new`/`ctx` with `finish=length`. STOP is polled on fd 0 between tokens (POSIX `poll`/`read`;
+the Windows build reads the idle command loop one line at a time and does not poll STOP inside a request — noted as a
+limit). `QUIT` or EOF ends the process. `--ignore-eos` keeps its one-shot meaning: it bans the stop ids' logits and
+skips the stop check; the server does not pass it.
+
+**The reset.** Each GEN starts at position 0; only the per-sequence position is reset. No cache is cleared: a token's
+attention reads only rows 0..pos, and every row it reads was written by the current request before it was read, so
+the full layers' and the SWA ring's rows beyond the new pos are never read. One sequence at a time; the server's FIFO
+serializes requests. The protocol test proves it: a request, then a STOP-cancelled 64-token request, then the same
+request again, and the ids equal each other and a fresh one-shot process's for the same prompt: **8 ids,
+100,45518,107,101,818,5279,529,7001**, with `--ctx 256 --expert-vram-mib 4000 --prompt-batch 32`, DONE
+`prompt_ms 5856.037 decode_ms 2472.192 finish length`, and the STOP arm `1` T line and `DONE ... cancel`.
+
+**Tests.** `engine/vulkan/tools/serve_check.py` is ctest #19 and runs the real runner: `--version`, INFO/READY, a
+GEN's T stream and six-field DONE, STOP -> cancel, a second request after the cancel, QUIT's exit 0, and the
+comparison with the fresh one-shot. `terminal/tests/terminal/test_engine_serve_vulkan.py` drives the server's own
+`StrataEngine`: READY/GEN/T/DONE/STOP and the per-sequence reset against the real runner when `STRATA_VK_MODEL` is
+set, plus a stub that speaks the protocol and a stub that exits before READY (`EngineDied`) followed by a restart.
+It skips when the Terminal's serve dependencies (jinja2 and the package) are absent, as on this box; it is the
+Terminal suite's test, not a backend-selection change.
+
+**Limits.** One request at a time; raw completions (the server sends ids; no chat template in the engine); speculation
+is refused with `--serve` (the one-shot `--spec` is unchanged); `GENI`/images, `BGEN`/batch, `PP` and `RESUME` are
+not implemented; the STOP poll is POSIX (Windows documented above); the DONE has only the first six fields (no
+drafted/looked-up/reused counts this engine cannot truthfully provide). Steps 2-5 (setup, the Vulkan run config, the
+Terminal's backend matrix, the package) are not started.
+
+### W9 step 2: the explicit Vulkan setup path
+
+`./setup.sh --backend vulkan --model PATH ...` is the only way in. `terminal/setup.py` adds "vulkan" to its
+`--backend` choices and dispatches, before its family and parser paths, to `engine/vulkan/setup_vulkan.py`; no other
+installation path selects Vulkan, and the CUDA / HIP / SYCL defaults and goldens are unchanged. The setup path is
+Linux x86_64 only for now (the matrix's committed platform); the macOS engine is Metal, the Vulkan path's Windows
+build is not tested, and ARM Linux is refused rather than given a config the launch and update paths would refuse.
+
+**The build.** `setup_vulkan.py` builds `engine/vulkan` into `engine/build-vulkan` (target
+`strata_vulkan_gemma4_run`, `-DSTRATA_VULKAN_BUILD_TESTS=OFF`) through setup.py's `cmake_build`; it keeps its own
+source stamp (setup.py's `ENGINE_SOURCES` does not include `engine/vulkan`) and writes
+`engine/build-vulkan/BUILD.json` (backend `vulkan`, source `local-vulkan`, the version from `--version`, archs
+`["vulkan-compute"]`, the source hash and the platform). `--no-build` reuses an existing binary; `--force-build`
+rebuilds; `--check` builds and writes nothing. `ENGINE_SOURCE_ENTRIES` now includes `vulkan`, so the 0.2.16 old-layout
+migration leaves the new engine subproject in place (it moved it once in this working tree before the entry was added;
+the tree was restored).
+
+**The card.** The runner's new `--probe` lists the Vulkan devices with `Device::create`'s own enumeration, no model and
+no vulkaninfo parser:
+`DEVICE <i> name=... memory_mib=... subgroup=... arithmetic=0|1 type=...`. On the RX 580 (2026-11-30):
+`DEVICE 0 name=AMD Radeon Graphics (RADV POLARIS10) memory_mib=8192 subgroup=64 arithmetic=1 type=discrete` and
+`DEVICE 1 name=llvmpipe (LLVM 20.1.2, 256 bits) memory_mib=64024 subgroup=8 arithmetic=1 type=cpu`. A physical device
+that cannot be created (no compute queue) is noted on stderr and the enumeration continues, so a usable GPU behind it
+is still listed; indexes past the last device are noted the same way (`probe: device N unavailable: ...`), while only
+a run that lists no device at all prints `PROBE_ERROR`. The setup parses the DEVICE lines only. It never chooses the
+CPU device; it prefers a discrete GPU, then the integrated one with the most device-local memory, or honours
+`--device N`; a device without subgroup arithmetic, without a hardware type or with less than 3500 MiB device-local
+is refused with the reason. The experts live in host RAM; below 18 GB of RAM the setup prints a warning,
+not a refusal.
+
+**The model and the tokenizer.** No pinned Hugging Face entry exists for the HauhauCS Gemma 4 file, so `--model` is
+required: a local `.gguf` whose `general.architecture` is `gemma4`, read from the header, not the file name. The
+server's detokenizer needs the Hugging Face tokenizer files (`tokenizer.json` or `vocab.json`) beside the GGUF or in
+`--tokenizer DIR`; this path does not download them. The draft model is not added: step 1's `--serve` is the
+raw-completion protocol and speculation is not wired into it.
+
+**The config.** `strata-gemma4-vulkan.json` (or `--config`): `backend` `vulkan`; `exe`
+`engine/build-vulkan/strata_vulkan_gemma4_run` (relative to `cwd`); `args` `--model <absolute> --ctx <N> --device
+<index> --expert-ram on --expert-vram-mib <M>`; `cwd`; `tokenizer`; `model_name` `gemma4-26b-a4b-vulkan`; `log`; `port`;
+`env` `{}`. No `--max-context` (models.describe reads `--ctx`), no HIP flags and no `"gpu"` key (the server would set
+`CUDA_VISIBLE_DEVICES`; `--device N` selects the Vulkan index). The expert budget's default is the card's device-local
+memory less 4096 MiB (4096 on the 8 GiB card).
+
+**Refusals.** A platform other than Linux x86_64; a missing, unreadable or non-Gemma 4 model; no tokenizer files; a CPU,
+arithmetic-less or small device; a bad `--device` index; `--ctx` outside 256..8192 (this path's band); a bad port;
+`--no-build` without a binary. There is no silent fallback to another backend.
+
+**Tests.** `terminal/tools/test_setup_vulkan.py` has 18 tests with no GPU or network (the `--probe` output, the CMake
+call patched, a synthetic GGUF header, the config fields and its `--expert-ram on`, an `install()` refusal, the
+refusals, the opt-in dispatch and the migration entry).
+The existing setup tests pass: `test_setup_vulkan` 17, `test_setup_sycl` 25 (1 skip; its backend-choice assertion was
+updated for the new "vulkan" choice), `test_setup_choices` 65, `test_setup_amd` 77, `test_setup_golden` 4; the golden
+JSON is unchanged, so the default path is byte-identical. A real `--check` with the HauhauCS GGUF and a tokenizer
+folder printed the Gemma 4 model, the tokenizer, the engine path and the config plan and wrote nothing (exit 0).
+Without a built `engine/build-vulkan` the `--check` plan does not show a selected card: the probe needs the runner, so
+build first and then `--check`, or run the engine's `--probe` directly.
+
+**Not in this step.** Step 3 (the Terminal backend matrix), step 5 (the package) and the server end-to-end run (the
+Terminal serve dependencies, jinja2, and the Hugging Face tokenizer files are not present on this box; the config's
+fields are unit-tested). The four Terminal tests that still assert Vulkan is unknown are Step 3/4's deliberate update,
+not this setup path's; they are unchanged and pass against the untouched matrix. The Vulkan engine build through the
+setup path is asserted by the unit test (the CMake call); the engine itself was built by the normal CMake command and
+its `--probe` run on the card.
+
 ### Polaris and subnormals
 
 The RX 580 flushes fp32 subnormal numbers to zero. One synthetic router case whose reference intermediate is

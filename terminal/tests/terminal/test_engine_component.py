@@ -253,8 +253,21 @@ class Where(unittest.TestCase):
 
     def test_backend_override_is_validated(self):
         self.assertEqual(ec.detect_backend({"STRATA_ENGINE_BACKEND": "HIP"}), ("hip", "environment"))
+        self.assertEqual(ec.detect_backend({"STRATA_ENGINE_BACKEND": "vulkan"}), ("vulkan", "environment"),
+                         "Vulkan is an explicit opt-in, not an unknown backend")
+        self.assertEqual(ec.detect_backend({"STRATA_ENGINE_BACKEND": "vk"}), ("vulkan", "environment"),
+                         "the vk alias names the Vulkan family")
         with self.assertRaises(ec.ComponentProblem):
-            ec.detect_backend({"STRATA_ENGINE_BACKEND": "vulkan"})
+            ec.detect_backend({"STRATA_ENGINE_BACKEND": "tpu"})
+
+    def test_detection_never_returns_vulkan_by_itself(self):
+        """Only an environment override or a saved choice names Vulkan; the probes and sysfs never do."""
+        with mock.patch.object(ec, "saved_backend", return_value=None), \
+                mock.patch.object(ec, "host_platform", return_value="linux-x86_64"), \
+                mock.patch.object(ec, "nvidia_smi_path", return_value=None), \
+                mock.patch.object(ec.shutil, "which", return_value=None), \
+                mock.patch.object(ec, "_drm_vendor_backend", return_value=None):
+            self.assertEqual(ec.detect_backend({}), (None, "no GPU tool answered"))
 
     def test_detection_runs_only_read_only_tools(self):
         calls = []

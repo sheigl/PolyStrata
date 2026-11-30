@@ -53,6 +53,20 @@
 // window to show the ring-wrap failure; leave it off.  A stop picked inside a window ends it before the next draft
 // row is forwarded, so the speculative arm's rows are the plain path's.
 //
+// W9 step 1: `--version` prints the engine version and exits before any file or device is touched; `--probe` lists the
+// Vulkan devices (index, name, device-local MiB, subgroup width, arithmetic) and exits, for the setup path.  `--serve` loads
+// the model once, prints `INFO ...` and `READY <ctx> stop` on stdout, and then speaks the server's resident protocol
+// on stdin/stdout: `GEN <max_new>[ key=value ...] <id,id,...>` -> a `T <id>` line per generated token -> `DONE
+// <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>` (finish: stop|length|cancel); `STOP` aborts the
+// current generation (the engine polls stdin between tokens) and `QUIT` exits.  One request at a time; each request
+// starts at pos 0 and only the per-sequence position is reset, because attention reads only rows 0..pos and every
+// row is written before it is read (the rows beyond pos are never read, so no cache is cleared).  The sampling keys
+// are temperature, top_p, top_k, min_p and seed; the server's penalty_* keys and turn_at are accepted and ignored
+// (the port's sampler has no penalties and keeps no turn checkpoints), and the protocol defaults are greedy
+// (temperature 0, top_p 1, top_k 0, min_p 0) because the server omits temperature for a greedy request.  This is a
+// raw-completion protocol: the server sends token ids, the engine streams ids, and speculation is not wired into
+// `--serve` yet (the one-shot --spec is unchanged).  `--chat`/`--interactive` are refused with --serve.
+//
 // W4c: `--spec-batched` verifies the window in one call of the batch graph (the dense front/back and the all-rows
 // head are grouped over T rows; the attention and the routed experts stay per token, T < 32) instead of the
 // sequential `--spec-sequential` (the default, the W4b reference mode).  It needs `--prompt-batch` (the batch buffers
@@ -102,6 +116,7 @@
 #include "runtime.hpp"
 #include "sampler.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -112,9 +127,15 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -140,10 +161,396 @@ void write_file(const std::string& path, const std::string& bytes) {
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
+// W9 step 1: the engine's own version, printed by --version before any file or device is touched.
+constexpr const char* kRunnerVersion = "0.1.66";
+
+// The stdin reader for --serve.  POSIX reads fd 0 with a zero-timeout poll between tokens, so STOP/QUIT arrive
+// without a second thread and the exit cannot race a detached reader; on Windows the idle loop reads one line at a
+// time and a STOP during a request is not polled (documented in VULKAN.md, "W9 step 1").
+class ServeInput {
+public:
+    // One line, without its newline.  timeout_ms < 0 waits; 0 returns false when no complete line is waiting.
+    bool line(std::string& out, int timeout_ms) {
+        for (;;) {
+            const size_t nl = buffer_.find('\n');
+            if (nl != std::string::npos) {
+                out = buffer_.substr(0, nl);
+                buffer_.erase(0, nl + 1);
+                if (!out.empty() && out.back() == '\r') out.pop_back();
+                return true;
+            }
+            if (eof_) return false;
+#if defined(_WIN32)
+            if (timeout_ms == 0) return false;
+            std::string text;
+            if (!std::getline(std::cin, text)) {
+                eof_ = true;
+                return false;
+            }
+            if (!text.empty() && text.back() == '\r') text.pop_back();
+            out = text;
+            return true;
+#else
+            pollfd pfd{STDIN_FILENO, POLLIN, 0};
+            const int ready = ::poll(&pfd, 1, timeout_ms);
+            if (ready < 0) {
+                eof_ = true;
+                return false;
+            }
+            if (ready == 0) return false;
+            char chunk[4096];
+            const ssize_t got = ::read(STDIN_FILENO, chunk, sizeof chunk);
+            if (got <= 0) {
+                eof_ = true;
+                return false;
+            }
+            buffer_.append(chunk, static_cast<size_t>(got));
+#endif
+        }
+    }
+
+    bool eof() const { return eof_ && buffer_.find('\n') == std::string::npos; }
+
+private:
+    std::string buffer_;
+    bool eof_ = false;
+};
+
+bool parse_gen_number(const std::string& text, long& value) {
+    if (text.empty()) return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != '\0') return false;
+    value = parsed;
+    return true;
+}
+
+bool parse_gen_float(const std::string& text, float& value) {
+    if (text.empty()) return false;
+    char* end = nullptr;
+    const float parsed = std::strtof(text.c_str(), &end);
+    if (end == text.c_str() || *end != '\0') return false;
+    value = parsed;
+    return true;
+}
+
+// One `key=value` of a GEN line.  The sampler's five keys are applied; the server's penalty_* keys and its turn_at
+// checkpoint position are accepted and ignored (this port's sampler has no penalties and keeps no turn checkpoint).
+bool apply_gen_key(const std::string& key, const std::string& value, SamplerConfig& config, std::string& error) {
+    if (key == "temperature") {
+        if (!parse_gen_float(value, config.temp)) { error = "temperature is not a number"; return false; }
+        return true;
+    }
+    if (key == "top_p") {
+        if (!parse_gen_float(value, config.top_p)) { error = "top_p is not a number"; return false; }
+        return true;
+    }
+    if (key == "min_p") {
+        if (!parse_gen_float(value, config.min_p)) { error = "min_p is not a number"; return false; }
+        return true;
+    }
+    if (key == "top_k") {
+        long v = 0;
+        if (!parse_gen_number(value, v) || v < 0) { error = "top_k is not a non-negative integer"; return false; }
+        config.top_k = static_cast<uint32_t>(v);
+        return true;
+    }
+    if (key == "seed") {
+        if (value.empty()) { error = "seed is not a number"; return false; }
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(value.c_str(), &end, 10);
+        if (end == value.c_str() || *end != '\0') { error = "seed is not a number"; return false; }
+        config.seed = static_cast<uint64_t>(v);
+        return true;
+    }
+    if (key == "penalty_repeat" || key == "penalty_freq" || key == "penalty_present" || key == "penalty_last_n") {
+        static bool warned = false;
+        if (!warned) {
+            std::fprintf(stderr,
+                         "serve: the penalty_* sampling keys are accepted and ignored (this port's sampler has no "
+                         "penalties)\n");
+            warned = true;
+        }
+        return true;
+    }
+    if (key == "turn_at") {
+        return true;   // the server's chat checkpoint position; this port keeps no checkpoints
+    }
+    error = "unknown GEN key " + key;
+    return false;
+}
+
+// `GEN <max_new>[ key=value ...] <id,id,...>`: the server's line, exactly.  The ids are the final token; the keys are
+// between it and max_new, and a key's value never contains a space.
+bool parse_gen_line(const std::string& line, uint32_t vocab, uint32_t ctx, const SamplerConfig& base,
+                    uint32_t& max_new, std::vector<int32_t>& ids, SamplerConfig& config, std::string& error) {
+    std::istringstream in(line);
+    std::string command;
+    if (!(in >> command) || command != "GEN") {
+        error = "expected GEN";
+        return false;
+    }
+    std::string text;
+    if (!(in >> text)) {
+        error = "GEN needs max_new";
+        return false;
+    }
+    long m = 0;
+    if (!parse_gen_number(text, m) || m < 0 || static_cast<unsigned long>(m) > 0x7FFFFFFFul) {
+        error = "GEN max_new must be a non-negative integer";
+        return false;
+    }
+    max_new = static_cast<uint32_t>(m);
+    config = base;
+    std::string ids_text;
+    while (in >> text) {
+        if (ids_text.empty()) {
+            const size_t eq = text.find('=');
+            if (eq != std::string::npos) {
+                if (!apply_gen_key(text.substr(0, eq), text.substr(eq + 1), config, error)) return false;
+                continue;
+            }
+            ids_text = text;   // the final token is the id list
+        } else {
+            error = "unexpected text after the ids";
+            return false;
+        }
+    }
+    if (ids_text.empty()) {
+        error = "GEN needs the comma-separated ids";
+        return false;
+    }
+    const char* p = ids_text.c_str();
+    for (;;) {
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end == p) {
+            error = "GEN ids are not a comma-separated integer list";
+            return false;
+        }
+        if (v < 0 || static_cast<unsigned long>(v) >= vocab) {
+            error = "GEN id is outside the vocabulary";
+            return false;
+        }
+        ids.push_back(static_cast<int32_t>(v));
+        if (*end == '\0') break;
+        if (*end != ',') {
+            error = "GEN ids are not a comma-separated integer list";
+            return false;
+        }
+        p = end + 1;
+    }
+    if (ids.empty()) {
+        error = "GEN needs at least one id";
+        return false;
+    }
+    if (ids.size() > ctx) {
+        error = "the prompt is longer than the context";
+        return false;
+    }
+    return true;
+}
+
+// W9 step 1: the resident server protocol.  stdout carries only INFO/READY/T/DONE/ERR lines; every diagnostic stays on
+// stderr.  The model is already loaded and stays resident; each GEN starts at position 0 and the caches are not
+// cleared: a token's attention reads only rows 0..pos, and every row it reads was written by the current request
+// before it was read, so the rows a previous request left beyond the new pos are never read.
+int run_serve(Gemma4Model& model, const Gemma4Tokenizer& tokenizer, const Gemma4Params& params, uint32_t ctx,
+              const SamplerConfig& base_sampler, bool ignore_eos, bool draft_loaded) {
+    std::printf("INFO backend=vulkan ctx=%u kv=%s layers=%u experts=%u vocab=%u draft=%u\n", ctx,
+                params.kv_fp16 ? "fp16" : "fp32", model.layers(), model.experts(), model.vocab(),
+                draft_loaded ? 1u : 0u);
+    std::printf("READY %u stop\n", ctx);
+    std::fflush(stdout);
+
+    ServeInput input;
+    std::vector<float> logits(model.vocab(), 0.0f);
+    const std::vector<int32_t>& stops = tokenizer.stop_ids();
+    std::string pending;   // a GEN read during a request, handled after its DONE (the server serializes requests)
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto milliseconds = [](const std::chrono::steady_clock::time_point& a,
+                                 const std::chrono::steady_clock::time_point& b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    for (;;) {
+        std::string line;
+        if (!pending.empty()) {
+            line.swap(pending);
+        } else if (!input.line(line, -1)) {
+            break;
+        }
+        if (line.empty()) continue;
+        if (line == "QUIT") break;
+        if (line == "STOP") continue;   // idle: nothing to stop
+        if (line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR unsupported command\n");
+            std::fflush(stdout);
+            continue;
+        }
+        uint32_t max_new = 0;
+        std::vector<int32_t> ids;
+        SamplerConfig config = base_sampler;
+        std::string error;
+        if (!parse_gen_line(line, model.vocab(), ctx, base_sampler, max_new, ids, config, error)) {
+            std::printf("ERR %s\n", error.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+
+        // The prompt from position 0.  --prompt-batch uses the same chunked prefill as the one-shot; the last chunk's
+        // last row's logits are the ones the first generated token is drawn from.
+        const auto t_request = now();
+        uint32_t pos = 0;
+        try {
+            if (params.prompt_batch == 0) {
+                for (const int32_t id : ids) model.forward(id, pos++);
+            } else {
+                size_t done = 0;
+                while (done < ids.size()) {
+                    uint32_t chunk = params.prompt_batch;
+                    if (chunk > model.batch_rows()) chunk = model.batch_rows();
+                    const size_t left = ids.size() - done;
+                    if (chunk > left) chunk = static_cast<uint32_t>(left);
+                    model.forward_batch(ids.data() + done, pos, chunk);
+                    pos += chunk;
+                    done += chunk;
+                }
+            }
+            model.logits().download(logits.data(), sizeof(float) * logits.size());
+        } catch (const std::exception& e) {
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            continue;
+        }
+        const auto t_prefill = now();
+        const double prompt_ms = milliseconds(t_request, t_prefill);
+        const auto t_decode = now();
+        uint32_t generated = 0;
+        const char* finish = "length";
+        bool quit_after = false;
+        Sampler sampler(config);
+        while (generated < max_new) {
+            std::string command;
+            bool stopped = false;
+            while (input.line(command, 0)) {
+                if (command == "STOP") {
+                    finish = "cancel";
+                    stopped = true;
+                    break;
+                }
+                if (command == "QUIT") {
+                    finish = "cancel";
+                    quit_after = true;
+                    stopped = true;
+                    break;
+                }
+                if (command.rfind("GEN ", 0) == 0) {
+                    pending = command;   // the next request, handled after this DONE
+                    continue;
+                }
+                // An unknown control line inside a request is ignored; ERR is for a malformed request.
+            }
+            if (stopped) break;
+            if (input.eof()) {   // the server closed the pipe: end the request and the loop
+                finish = "cancel";
+                quit_after = true;
+                break;
+            }
+            if (pos >= ctx) {
+                finish = "length";
+                break;
+            }
+            if (ignore_eos) {
+                for (const int32_t id : stops) {
+                    if (id >= 0 && static_cast<size_t>(id) < logits.size()) {
+                        logits[static_cast<size_t>(id)] = -INFINITY;
+                    }
+                }
+            }
+            const int32_t id = sampler.pick(logits);
+            if (!ignore_eos && tokenizer.is_stop(id)) {
+                finish = "stop";
+                break;
+            }
+            std::printf("T %d\n", id);
+            std::fflush(stdout);
+            ++generated;
+            if (generated >= max_new) {
+                finish = "length";
+                break;   // the last token's logits are never needed
+            }
+            try {
+                model.forward(id, pos++);
+                model.logits().download(logits.data(), sizeof(float) * logits.size());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "serve: the token forward failed: %s\n", e.what());
+                finish = "length";
+                break;
+            }
+        }
+        const double decode_ms = milliseconds(t_decode, now());
+        std::printf("DONE %u %zu %.3f %.3f %s\n", generated, ids.size(), prompt_ms, decode_ms, finish);
+        std::fflush(stdout);
+        if (quit_after) break;
+    }
+    return 0;
+}
+
+// W9 step 2: the setup path's device discovery.  Device::create(index) already enumerates, checks a compute queue and
+// builds the logical device; this lists the first eight physical devices in the loader's order with everything the
+// setup needs: the explicit index, the card's name, its device-local memory, the subgroup width and whether it has the
+// subgroup arithmetic the engine's attention requires.  The setup selects one and writes its index into --device.
+int probe_devices() {
+    int listed = 0;
+    int usable = 0;
+    for (int i = 0; i < 8; ++i) {
+        try {
+            const std::unique_ptr<Device> device = Device::create(i);
+            const VkSubgroupFeatureFlags ops = device->subgroup_operations();
+            const bool arithmetic = (ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+            const VkPhysicalDeviceType kind = device->properties().deviceType;
+            const char* type = kind == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "discrete"
+                               : kind == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "integrated"
+                               : kind == VK_PHYSICAL_DEVICE_TYPE_CPU ? "cpu"
+                               : kind == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? "virtual"
+                                                                             : "other";
+            std::printf("DEVICE %d name=%s memory_mib=%llu subgroup=%u arithmetic=%d type=%s\n", i,
+                        device->name().c_str(), static_cast<unsigned long long>(device->device_local_bytes() >> 20),
+                        device->subgroup_size(), arithmetic ? 1 : 0, type);
+            ++listed;
+            if (arithmetic) ++usable;
+        } catch (const std::exception& error) {
+            // A physical device with no compute queue, or an index past the last device, does not hide the devices
+            // after it: the loader's indexes are fixed, and a usable GPU may come later.  stderr carries the note;
+            // stdout stays the DEVICE lines the setup parses.
+            std::fprintf(stderr, "probe: device %d unavailable: %s\n", i, error.what());
+            continue;
+        }
+    }
+    if (listed == 0) {
+        std::printf("PROBE_ERROR no Vulkan device with a compute queue was found\n");
+        std::fflush(stdout);
+        return 1;
+    }
+    std::fflush(stdout);
+    return usable > 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // W9: the updater's binary smoke test and the server's version probe; never touches a file or the card.
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::printf("%s\n", kRunnerVersion);
+            return 0;
+        }
+        if (std::string(argv[i]) == "--probe") {
+            return probe_devices();   // W9 step 2: no file or model, only the Vulkan devices
+        }
+    }
     std::string model_path;
     std::string prompt = "Hello";
     std::string prompt_file;
@@ -176,6 +583,7 @@ int main(int argc, char** argv) {
     bool window_hashes = false;
     bool spec_batched = false;
     bool spec_sequential = false;
+    bool serve = false;
     Gemma4Params params;
 
     const char* usage =
@@ -187,6 +595,7 @@ int main(int argc, char** argv) {
         "          [--draft-model PATH] [--draft-vocab N] [--spec N] [--spec-follow]\n"
         "          [--spec-oracle] [--spec-corrupt N] [--spec-batched | --spec-sequential]\n"
         "          [--spec-no-ring] [--window-hashes]\n"
+        "          [--serve] [--version] [--probe] [--max-context N]\n"
         "          [--chat | --interactive] [--system TEXT] [--no-think]\n"
         "          [--dump-text FILE] [--dump-ids FILE] [--dump-top K] [--stats]\n"
         "          [--dump-router FILE] [--dump-logits-bin FILE] [--force-expert LAYER:SLOT:EXPERT]\n";
@@ -211,6 +620,8 @@ int main(int argc, char** argv) {
             chat_mode = true;
         } else if (a == "--interactive") {
             interactive = true;
+        } else if (a == "--serve") {
+            serve = true;
         } else if (a == "--system") {
             system_text = value("--system");
             system_given = true;
@@ -228,8 +639,8 @@ int main(int argc, char** argv) {
             min_p = std::strtof(value("--min-p"), nullptr);
         } else if (a == "--seed") {
             seed = std::strtoull(value("--seed"), nullptr, 10);
-        } else if (a == "--ctx") {
-            ctx = static_cast<uint32_t>(std::strtoul(value("--ctx"), nullptr, 10));
+        } else if (a == "--ctx" || a == "--max-context") {
+            ctx = static_cast<uint32_t>(std::strtoul(value(a.c_str()), nullptr, 10));
         } else if (a == "--device") {
             device_index = std::atoi(value("--device"));
         } else if (a == "--tokens") {
@@ -436,6 +847,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--spec is a one-shot mode; --interactive speculative turns are W4c\n");
         return 2;
     }
+    if (serve && (chat_mode || interactive)) {
+        std::fprintf(stderr, "--serve speaks token ids; --chat and --interactive are one-shot modes\n");
+        return 2;
+    }
+    if (serve && spec != 0) {
+        std::fprintf(stderr,
+                     "--serve is the W9 step-1 raw-completion protocol; speculation is not wired into it yet "
+                     "(the one-shot --spec is unchanged)\n");
+        return 2;
+    }
     if (spec != 0 && temp > 0.0f) {
         std::fprintf(stderr,
                      "--spec is greedy only in W4b (the target's exact-match accept); pass --temp 0\n");
@@ -599,6 +1020,19 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "\n");
             }
+        }
+
+        if (serve) {
+            // W9 step 1: the resident protocol.  The protocol defaults are greedy: the server omits temperature for a
+            // greedy request and sends its sampling keys for a sampled one, so the CLI's one-shot --temp/--top-k/
+            // --top-p/--min-p are not used here; --seed is the base seed when the request has none.
+            SamplerConfig serve_base;
+            serve_base.temp = 0.0f;
+            serve_base.top_k = 0;
+            serve_base.top_p = 1.0f;
+            serve_base.min_p = 0.0f;
+            serve_base.seed = seed;
+            return run_serve(model, tokenizer, params, ctx, serve_base, ignore_eos, draft != nullptr);
         }
 
         SamplerConfig config;

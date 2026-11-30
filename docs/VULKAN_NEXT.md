@@ -1281,6 +1281,17 @@ Implement in `tools/gemma4_run.cpp`, keeping the one-shot CLI untouched:
 - The API also expects chat-formatted prompts and a tokenizer directory, so full server use depends on **W5** (chat
   templates) as well. A first milestone can serve raw completions; say so in the docs.
 
+**Status (2026-11-30): step 1 is implemented in this tree.** `--version` prints `0.1.66`; `--serve` loads once,
+prints `INFO ...` and `READY <ctx> stop`, and speaks the server's exact `GEN`/`T`/`DONE`/`STOP`/`QUIT` lines (sampling
+keys temperature/top_p/top_k/min_p/seed; the penalty_* keys and turn_at accepted and ignored; the protocol defaults
+are greedy). Each request starts at position 0 and no cache is cleared: attention reads only rows 0..pos and every
+row is written before it is read. The test's request -> STOP-cancelled request -> same request and a fresh one-shot
+all give the same 8 ids. `engine/vulkan/tools/serve_check.py` (ctest #19) covers --version, INFO/READY, GEN/T/DONE,
+STOP/cancel, QUIT and the reset; `terminal/tests/terminal/test_engine_serve_vulkan.py` covers the server's
+StrataEngine plus the stub death-before-READY/restart and skips without the Terminal's serve dependencies. `--serve`
+is raw completions and refuses `--chat`/`--interactive`/`--spec`; `GENI`/`BGEN`/`PP`/`RESUME` are not implemented;
+the Windows STOP poll is documented. Steps 2-5 remain. Details: VULKAN.md, "W9 step 1: the resident --serve protocol".
+
 ### Step 2: an isolated setup path, following the SYCL pattern
 
 The closest existing pattern is **not** the HIP tables — it is `engine/sycl/setup_intel.py`, which keeps the whole
@@ -1314,6 +1325,19 @@ alternative backend out of setup's CUDA/HIP code and replaces only the device-de
   `FAMILIES["gemma4"]["engine"] == "poly"` (`terminal/setup.py:1164-1210` and the dispatch at `:13452-13480`)
   would build strata-poly instead, and would drag Vulkan into `test_family_parsers.py`'s exact parser matrix.
 
+**Status (2026-11-30): the setup path is implemented; the Terminal matrix (step 3) and the package (step 5) are not.**
+`--backend vulkan` is explicit opt-in only: terminal/setup.py accepts the choice and dispatches before its family and
+parser paths to engine/vulkan/setup_vulkan.py, which lists the devices with the runner's new `--probe`, refuses a
+a platform other than Linux x86_64, a non-Gemma 4 model, a missing Hugging Face tokenizer folder, or a CPU/arithmetic-less/small
+device, builds engine/vulkan into engine/build-vulkan (tests off) with its own source stamp and BUILD.json, and writes
+a Vulkan-native run config (`--device`, `--ctx`, no HIP flags, no "gpu" key). ENGINE_SOURCE_ENTRIES now includes
+"vulkan" so the 0.2.16 layout migration stops moving the new engine subproject. Tests: test_setup_vulkan 17 (no
+GPU/network; 18), test_setup_sycl 25 (1 skip; the backend-choice assertion updated), test_setup_choices 65,
+test_setup_amd 77 and test_setup_golden 4 (the golden JSON unchanged); a real --check with the HauhauCS GGUF printed
+the plan and wrote nothing (without a built engine it does not show the card; --probe needs the runner). The four Terminal tests that still assert Vulkan is unknown belong to step 3/4's deliberate
+update. The server end-to-end is not run here (jinja2 and the Hugging Face tokenizer files are absent); the config's
+fields are unit-tested. Details: VULKAN.md, "W9 step 2: the explicit Vulkan setup path".
+
 ### Step 3: the Terminal and the component system
 
 Required edits, with the places that currently reject an unknown backend:
@@ -1331,6 +1355,25 @@ Required edits, with the places that currently reject an unknown backend:
   DFlash2 here), `local_engine.py`'s `components add-build` (assumes an entrypoint called `strata` and numeric
   `--version`), and `serve/telemetry.py:1417-1445` (there is no Vulkan GPU reader, so card monitoring needs one or
   must be documented as absent).
+
+**Status (2026-11-30): step 3's Terminal matrix and detection are implemented; step 5 (the package) remains.**
+`targets.BACKEND_MATRIX` lists `vulkan` on `linux-x86_64` only: the setup path is Linux x86_64 only, the
+engine's Windows build is not committed or tested, and macOS is the Metal path. It is explicit opt-in: the automatic
+detection probes and sysfs still return only cuda/hip/sycl (on this box the automatic answer is `hip` via sysfs), and
+`vulkan` is returned only by `STRATA_ENGINE_BACKEND=vulkan` (or the `vk` alias) or a saved `--backend vulkan`. A saved
+Vulkan choice is kept even though no single GPU make matches, because Vulkan spans vendors; its card is chosen by the
+run config's `--device`, not by a vendor. `engine_component.clean_backend_name`/`BACKEND_ALIASES`/`MAKE_NAMES` know it;
+`gpu_fit` maps no vendor for it (`vendor_of_backend`/`pick_vendor` return None, so no automatic vendor choice and no
+cross-vendor split); `strata launch --backend` offers it in the help and refuses nothing extra; `updater.GPU_MAKES`
+includes it for the installed-engine guard only (an explicit Vulkan engine is not replaced by a CUDA/HIP/SYCL update,
+and the feed carries no Vulkan package until step 5, so no update selects it by itself). The four tests that asserted
+Vulkan was invalid now document the opt-in, and new tests pin: detection never returns Vulkan, a saved Vulkan choice is
+honoured, the make guard keeps an installed Vulkan engine, a Vulkan feed package is a known kind, and gpu_fit maps no
+vendor. `test_setup_golden.py` and its JSON are unchanged. `MixedPcEngines` and the launch-screens class in
+`test_mixed_vendors` skip cleanly when the optional `regex`/`textual` packages are absent (the pure gpu_fit class still
+runs) and run as before when they are present. The setup path and the matrix agree on Linux x86_64 only:
+`setup_vulkan.host_problem` refuses ARM Linux, Windows and macOS, and `backend_supported("vulkan", "linux-aarch64")`
+gives the same platform list.
 
 ### Step 4: tests, including the ones that assert Vulkan is invalid today
 

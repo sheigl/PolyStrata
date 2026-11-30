@@ -27,6 +27,9 @@ BACKEND_MATRIX: dict[str, tuple[str, ...]] = {
     "cuda": ("windows-x86_64", "linux-x86_64", "linux-aarch64"),   # linux-aarch64: the NVIDIA DGX Spark (GB10, sm_121) only
     "hip": ("windows-x86_64", "linux-x86_64"),
     "sycl": ("linux-x86_64",),
+    # Vulkan is explicit opt-in only (never chosen by detection): the setup path (W9 step 2) is Linux x86_64 only;
+    # the engine also builds on Windows but that path is not committed or tested, and macOS is the Metal path.
+    "vulkan": ("linux-x86_64",),
     "cpu": ("macos-arm64", "macos-x86_64", "windows-x86_64", "linux-x86_64"),
 }
 

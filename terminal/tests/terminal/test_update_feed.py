@@ -127,6 +127,14 @@ class FeedChecks(unittest.TestCase):
         with self.assertRaisesRegex(feedmod.FeedError, "channel"):
             self.load(*signed(document(channel="beta"), self.key), channel="stable")
 
+    def test_a_vulkan_engine_package_is_a_known_kind(self):
+        """W9 step 3: the matrix knows Vulkan, so the feed may carry such a package (step 5 publishes one)."""
+        feed = self.load(*signed(document(engine={"packages": [
+            entry(backend="vulkan", variant="vulkan", url="vulkan.tar.gz")]}), self.key))
+        self.assertEqual(len(feed.engine), 1)
+        self.assertEqual(feed.engine[0].backend, "vulkan")
+        self.assertEqual(len(feed.skipped), 0)
+
     def test_malformed_entries_are_errors_not_defaults(self):
         for change in ({"sha256": "nothex"}, {"size": 0}, {"version": "latest"}, {"archs": []}, {"manifest_sha256": None}, {"size": True}):
             with self.subTest(change=change):

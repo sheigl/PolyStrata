@@ -9189,7 +9189,7 @@ OLD_LAYOUT_FILES = ("strata-*.json", "strata-*.log", "run-*.bat", "run-*.sh", "b
 OLD_LAYOUT_DIRS = ("models", "packs", "mtp", ".strata-mcp", "engine-sycl", "engine-cuda12", ".rocm-win", ENGINE_POLY_DIR,
                    OLD_ENGINE_POLY_DIR)
 #: engine/ of a 0.2.16 clone is the engine's source; anything else in it is the engine an older setup downloaded or compiled there
-ENGINE_SOURCE_ENTRIES = {"src", "include", "cmake", "metal", "sycl", "spark", "third_party", "tests", "bench", "CMakeLists.txt",
+ENGINE_SOURCE_ENTRIES = {"src", "include", "cmake", "metal", "sycl", "vulkan", "spark", "third_party", "tests", "bench", "CMakeLists.txt",
                          "CMakePresets.json"}
 #: the Terminal's own files, which a run config or run script of the old layout names at the clone's root
 TERMINAL_ENTRIES = ("strata.py", "setup.py", "serve", "strata_cli", "strata_control", "tools", "data", "ref", "bin", ".venv")
@@ -11128,6 +11128,32 @@ def sycl_setup(argv) -> int:
     return subprocess.call([sys.executable, str(script), *rest])
 
 
+def vulkan_setup(argv) -> int:
+    """--backend vulkan: the Vulkan engine (engine/vulkan), explicit opt-in only. There is no ready-made Vulkan engine:
+    it is compiled from source, then engine/vulkan/setup_vulkan.py lists the Vulkan devices with the engine's own
+    --probe, selects one, and writes the run config for a local Gemma 4 GGUF. Nothing of the CUDA / HIP / SYCL setup
+    paths is used or changed, and no installation path selects Vulkan without this flag."""
+    say()
+    say("  Vulkan (--backend vulkan): EXPERIMENTAL and explicit opt-in. Linux x86_64 only for now; a hardware Vulkan GPU "
+        "with a compute queue is needed (docs/VULKAN.md).")
+    if WIN:
+        fail("the Vulkan setup path is Linux x86_64 only for now (the Metal engine is the Mac path)", "docs/VULKAN.md")
+    rest, skip = [], False
+    for x in argv:                                     # setup_vulkan.py has its own flags (--model PATH)
+        if skip:
+            skip = False
+        elif x == "--backend":
+            skip = True
+        elif not x.startswith("--backend="):
+            rest.append(x)
+    script = engine_src() / "vulkan" / "setup_vulkan.py"
+    if not script.exists():
+        fail(f"{script} is missing", "use a full PolyStrata checkout (git clone)")
+    say("  There is no ready-made Vulkan engine: it is built from source (CMake and the Vulkan shader compiler), and "
+        "the setup writes the run config for a local Gemma 4 GGUF.")
+    return subprocess.call([sys.executable, str(script), *rest])
+
+
 def hip_build_here(gpu) -> bool:
     """Windows: whether engine/ holds the HIP engine compiled here (--build) for this card.  Then setup keeps that
     build - compiling it again when its source changed - instead of downloading the ready-made one over it."""
@@ -12796,6 +12822,8 @@ def main() -> int:
         pass
     _peek = lambda flag: next((v.split("=", 1)[1] if v.startswith(flag + "=") else sys.argv[i + 2] if i + 2 < len(sys.argv) else None   # noqa: E731
                                for i, v in enumerate(sys.argv[1:]) if v == flag or v.startswith(flag + "=")), None)
+    if _peek("--backend") == "vulkan" and not CONTROL:
+        return vulkan_setup(sys.argv[1:])              # W9 step 2: its own flags (--model PATH) and setup_vulkan.py
     from strata_control import retired
     _own = FAMILIES.get(_peek("--family") or "", {}).get("engine") == "poly"   # our deepseek family is strata-poly's DeepSeek V4 Flash
     if not _own and (retired.is_name(_peek("--family")) or (_peek("--model") and retired.is_name(_peek("--model"))
@@ -12996,10 +13024,12 @@ def main() -> int:
                          "settings (--attn-requant q5_k --loop-bf16 --tail-skip 4: faster, the answers move a "
                          "little; the default); off = the high-accuracy mode, without them. A later setup run keeps "
                          "off (\"small_card\" in the run config) until --inkling-small-card on")
-    ap.add_argument("--backend", choices=["cuda", "hip", "sycl"],
+    ap.add_argument("--backend", choices=["cuda", "hip", "sycl", "vulkan"],
                     help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
                          "Linux or Windows (chosen by itself when the PC has no NVIDIA card PolyStrata can use), "
-                         "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
+                         "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md), "
+                         "vulkan = the Vulkan engine, EXPERIMENTAL explicit opt-in: Linux, built from source, a local "
+                         "Gemma 4 GGUF (docs/VULKAN.md); never chosen by itself")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     a._custom_gguf_shards = None                      # set by --custom-gguf; None means "not using your own file"

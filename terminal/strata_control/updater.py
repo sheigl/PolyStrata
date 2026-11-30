@@ -627,11 +627,13 @@ def decide_engine(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     return _choose_engine(feed, ctx, state)[0]
 
 
-GPU_MAKES = ("cuda", "hip", "sycl")
+# Vulkan is a GPU backend for the installed-engine guard (an explicit Vulkan engine must not be replaced by a CUDA/HIP/SYCL
+# one); it is never detected automatically and the feed carries no Vulkan package yet, so no update selects it by itself.
+GPU_MAKES = ("cuda", "hip", "sycl", "vulkan")
 
 
 def installed_gpu_makes(root: Path, platform: str | None) -> set[str]:
-    """The GPU makes (cuda / hip / sycl) of the engines installed for this platform, whatever their state."""
+    """The GPU makes (cuda / hip / sycl / vulkan) of the engines installed for this platform, whatever their state."""
     try:
         found, _ = ec.scan(root)
     except OSError:

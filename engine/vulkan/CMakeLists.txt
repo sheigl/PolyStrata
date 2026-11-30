@@ -205,6 +205,13 @@ if(STRATA_VULKAN_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/spec_stop_check.py
                      --runner $<TARGET_FILE:strata_vulkan_gemma4_run>)
     set_tests_properties(strata_vulkan_spec_stop_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+
+    # W9 step 1: the resident --serve protocol (INFO/READY, GEN -> T -> DONE, STOP, QUIT and the per-request reset);
+    # it needs the target model and skips 77 without it.
+    add_test(NAME strata_vulkan_serve_check
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/serve_check.py
+                     --runner $<TARGET_FILE:strata_vulkan_gemma4_run>)
+    set_tests_properties(strata_vulkan_serve_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
   endif()
 
   # Needs a model file, so it is run by hand: --model MODEL.gguf [--tensor NAME] [--device N]

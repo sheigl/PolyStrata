@@ -9,6 +9,7 @@ the rx6000 package from a feed that also has the CUDA, rx9070, rx7900 and halo b
 the AMD engine as one this computer can run (for its other card) and keeps "newest" on the engine of the make in use; switching to it keeps the
 AMD choice the way `strata launch --backend amd` does."""
 import argparse
+import importlib.util
 import io
 import json
 import shutil
@@ -20,6 +21,10 @@ from strata_cli import update_cmd
 from strata_control import engine_component as ec, engine_library as lib, feed as feedmod, updater
 from tests.terminal import update_fixture as fx
 from tests.terminal.test_updater import UpdaterCase
+
+# The updater run-config class reads the terminal tokenizer, which needs the optional `regex` package. Without it the class
+# is skipped rather than erroring; with it, every test runs as before.
+_HAVE_REGEX = importlib.util.find_spec("regex") is not None
 
 
 def _detect_backend(environ=None):
@@ -81,17 +86,27 @@ class MixedPcHardware(unittest.TestCase):
         hw = update_cmd.requested_hardware("nvidia", environ={})
         self.assertEqual((hw["backend"], hw["cuda_archs"], hw["gfx"]), ("cuda", ["sm_86"], []))
 
-    def test_a_word_that_names_no_family_is_still_answered_by_the_feed(self):
+    def test_an_explicit_vulkan_request_is_honoured_and_the_feed_has_no_package_yet(self):
         hw = update_cmd.requested_hardware("vulkan", environ={})
+        self.assertEqual((hw["backend"], hw["backend_source"]), ("vulkan", "requested"))
         pick, reasons = feedmod.select_engine(FEED, hw)
-        self.assertIsNone(pick)
-        self.assertTrue(any("needs vulkan" in r for r in reasons))
+        self.assertIsNone(pick, "the feed carries no Vulkan package yet (step 5)")
+        self.assertTrue(any("needs vulkan" in r for r in reasons), reasons)
+
+    def test_the_make_guard_keeps_an_installed_vulkan_engine_from_a_cuda_update(self):
+        with mock.patch.object(updater, "installed_gpu_makes", return_value={"vulkan"}):
+            ctx = mock.Mock(hardware={"backend": "cuda", "backend_source": "detected",
+                                      "platform": "linux-x86_64", "makes": ["cuda"]})
+            refusal = updater.make_guard(ctx)
+        self.assertIn("Vulkan", refusal)
+        self.assertIn("NVIDIA", refusal)
 
     def test_the_make_guard_lets_the_named_family_through(self):
         ctx = mock.Mock(hardware=update_cmd.requested_hardware("amd", environ={}))
         self.assertIsNone(updater.make_guard(ctx))
 
 
+@unittest.skipUnless(_HAVE_REGEX, "the updater run-config tests need the terminal's regex package")
 class MixedPcEngines(UpdaterCase):
     """The installed engines on the two-card PC: the CUDA engine the PC picked first, and the hip-rx6000 one installed with --backend amd."""
 

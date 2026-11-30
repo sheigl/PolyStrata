@@ -498,7 +498,7 @@ def split_backend(value) -> tuple[str, str]:
     return name, ""
 
 
-BACKEND_ALIASES = {"nvidia": "cuda", "amd": "hip", "intel": "sycl", "arc": "sycl"}
+BACKEND_ALIASES = {"nvidia": "cuda", "amd": "hip", "intel": "sycl", "arc": "sycl", "vk": "vulkan"}
 SAVED_KEY = "engine_backend"
 
 
@@ -506,7 +506,7 @@ def clean_backend_name(value) -> str:
     """What the person typed for --backend, as an engine family name: 'intel' -> 'sycl', 'NVIDIA' -> 'cuda'; '' when it names none."""
     name = str(value or "").strip().lower()
     name = BACKEND_ALIASES.get(name, name)
-    return name if name in ("cuda", "hip", "sycl") else ""
+    return name if name in ("cuda", "hip", "sycl", "vulkan") else ""
 
 
 def saved_backend(environ=None) -> str | None:
@@ -519,6 +519,10 @@ def saved_backend(environ=None) -> str | None:
         return None
     if not value:
         return None
+    if value == "vulkan":
+        # Vulkan spans vendors: no single make has to match, so the explicit choice is kept (the run config selects the
+        # card with --device). It is still only ever used when the person asked for it (#saved choice, an env override).
+        return value
     here = gpu_makes_present()
     return value if (not here or value in here) else None
 
@@ -1121,7 +1125,7 @@ def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
 
 
 RELEASES_URL = "https://github.com/Niko1221/Strata/releases"
-MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel"}
+MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel", "vulkan": "Vulkan"}
 
 
 def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:

@@ -113,9 +113,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)    # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--gpu", metavar="LIST", help="graphics card numbers to use, e.g. 0 or 0,1 (default: the engine's choice). "
                    "With more than one card the engine decides which is the Main card; --gpu-roles (instead of --gpu) sets the roles yourself.")
-    g.add_argument("--backend", metavar="nvidia|amd|intel|auto",
-                   help="which make of graphics card the engine uses on a PC that has cards of more than one make (default: auto = NVIDIA first, "
-                        "then AMD, then Intel). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
+    g.add_argument("--backend", metavar="nvidia|amd|intel|vulkan|auto",
+                   help="which engine the PC uses: a make of graphics card when it has cards of more than one make (default: auto = NVIDIA "
+                        "first, then AMD, then Intel), or vulkan (explicit opt-in: the Vulkan engine, whose card is chosen by its run config's "
+                        "--device; never chosen automatically). Your choice is remembered for the next launch, update and app; 'auto' forgets it")
     g.add_argument("--gpu-roles", metavar="LIST", help="a role for each graphics card: main, helper or off, e.g. 1=main,0=helper (cards you do not name are off). "
                    "Main does the last steps of every answer; a helper holds part of the model")
     g.add_argument("--tune", type=_choice("a tuning mode", S.TUNE_MODES), metavar="quick|thorough|skip", help="find the fastest settings first (default: skip)")
@@ -826,7 +827,7 @@ def run_launch(a: argparse.Namespace) -> int:
             else:
                 family = _ec.clean_backend_name(word)
                 if not family:
-                    return fail(f"'{a.backend}' is not a make of graphics card Strata knows. Use nvidia, amd, intel or auto.", 2)
+                    return fail(f"'{a.backend}' is not an engine family Strata knows. Use nvidia, amd, intel, vulkan or auto.", 2)
                 os.environ[_ec.ENV_BACKEND] = family          # this launch and everything it starts
                 made = _ec.MAKE_NAMES[family]
                 if a.plan:
