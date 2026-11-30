@@ -361,6 +361,10 @@ Error free_device(void* p) {
     if (!p) return kSuccess;
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
+    // cudaFree synchronises the device before it returns, and the host relies on that: it frees buffers right after
+    // launching the kernels that read them.  sycl::free does not wait, so the memory would be reused while a queued
+    // kernel still reads it - which is what lost the device at the router.
+    device_synchronize();
     std::lock_guard<std::mutex> lock(r.mu);
     auto it = r.allocs.find(p);
     if (it == r.allocs.end()) return fail(kErrorInvalidValue);
@@ -390,6 +394,7 @@ Error free_host(void* p) {
     if (!p) return kSuccess;
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
+    device_synchronize();
     std::lock_guard<std::mutex> lock(r.mu);
     auto it = r.allocs.find(p);
     if (it == r.allocs.end()) return fail(kErrorInvalidValue);
@@ -504,9 +509,10 @@ Error stream_wait_event(Stream s, Event e, unsigned) {
     if (ensure() != kSuccess) return kErrorUnsupported;
     if (!e || !e->recorded) return kSuccess;
     try {
-        // the stream's next work waits for the event, as cudaStreamWaitEvent orders it
-        std::vector<sycl::event> deps{e->ev};
-        queue_of(s).ext_oneapi_submit_barrier(deps);
+        // cudaStreamWaitEvent orders the stream's next work after the event.  A barrier dependency expressed that, but
+        // the engine lost the device when two streams were ordered that way; waiting here instead is the correct
+        // order at the cost of the host (and the overlap) - to be replaced once the failure is understood.
+        e->ev.wait();
         return kSuccess;
     } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }

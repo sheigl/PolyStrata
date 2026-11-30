@@ -205,17 +205,17 @@ void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
 }
 
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream) {
-    sycl::queue& q = q_of(stream);
-    if (n0 > 0) q.memcpy(y0, x0, (size_t) n0 * 4);
-    if (n1 > 0) q.memcpy(y1, x1, (size_t) n1 * 4);
+    // through the runtime, not queue.memcpy: the copy runs as a kernel in CUDA and its host side may be pageable
+    // memory the caller registered, which a SYCL USM copy cannot take (and which faults the device if handed one)
+    if (n0 > 0) gpu::memcpy_async(y0, x0, (size_t) n0 * 4, gpu::kCopyDefault, static_cast<gpu::Stream>(stream));
+    if (n1 > 0) gpu::memcpy_async(y1, x1, (size_t) n1 * 4, gpu::kCopyDefault, static_cast<gpu::Stream>(stream));
 }
 
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
            void* stream) {
-    sycl::queue& q = q_of(stream);
-    if (n0 > 0) q.memcpy(y0, x0, (size_t) n0 * 4);
-    if (n1 > 0) q.memcpy(y1, x1, (size_t) n1 * 4);
-    if (n2 > 0) q.memcpy(y2, x2, (size_t) n2 * 4);
+    if (n0 > 0) gpu::memcpy_async(y0, x0, (size_t) n0 * 4, gpu::kCopyDefault, static_cast<gpu::Stream>(stream));
+    if (n1 > 0) gpu::memcpy_async(y1, x1, (size_t) n1 * 4, gpu::kCopyDefault, static_cast<gpu::Stream>(stream));
+    if (n2 > 0) gpu::memcpy_async(y2, x2, (size_t) n2 * 4, gpu::kCopyDefault, static_cast<gpu::Stream>(stream));
 }
 
 
