@@ -817,6 +817,78 @@ int main() {
         check(q8_ok, "ink_gate_norm_q8 q8_1 blocks");
     }
 
+
+    // ---- ink_conv: the causal short convolution, its residual, and the state it leaves
+    for (int with_dyn = 0; with_dyn < 2; ++with_dyn) {
+        const int channels = 6, heads = 2, taps = 4, rows = 5, keep = taps - 1;
+        std::vector<float> x((size_t) rows * channels), state((size_t) keep * channels), w((size_t) channels * taps);
+        std::vector<float> dyn(with_dyn ? (size_t) rows * heads * taps : 0);
+        for (auto& v : x) v = ndist(rng);
+        for (auto& v : state) v = ndist(rng);
+        for (auto& v : w) v = ndist(rng) * 0.3f;
+        for (auto& v : dyn) v = ndist(rng) * 0.3f;
+        std::vector<float> out((size_t) rows * channels, -1);
+        std::vector<float> st_ref = state;
+        Dev<float> dx(x.size()), dst(state.size()), dw(w.size()), dout(out.size());
+        std::unique_ptr<Dev<float>> ddyn;
+        dx.in(x);
+        dst.in(state);
+        dw.in(w);
+        dout.in(out);
+        if (with_dyn) {
+            ddyn = std::make_unique<Dev<float>>(dyn.size());
+            ddyn->in(dyn);
+        }
+        ink_conv(dx.get(), dst.get(), dw.get(), with_dyn ? ddyn->get() : nullptr, dout.get(), channels, heads, taps, rows,
+                 nullptr);
+        dout.out(out);
+        std::vector<float> st_got(state.size());
+        dst.out(st_got);
+
+        // the concatenated sequence the convolution looks back through
+        std::vector<double> seq((size_t) (keep + rows) * channels);
+        for (int k = 0; k < keep; ++k)
+            for (int c = 0; c < channels; ++c) seq[(size_t) k * channels + c] = st_ref[(size_t) k * channels + c];
+        for (int t = 0; t < rows; ++t)
+            for (int c = 0; c < channels; ++c) seq[(size_t) (keep + t) * channels + c] = x[(size_t) t * channels + c];
+
+        const double norm = 1.0 / std::sqrt((with_dyn ? 2.0 : 1.0) * taps + 1.0);
+        double worst = 0;
+        for (int t = 0; t < rows; ++t)
+            for (int c = 0; c < channels; ++c) {
+                double past[8];
+                for (int k = 0; k < taps; ++k) past[k] = seq[(size_t) (keep + t - k) * channels + c];
+                double acc = 0, mag = 0;
+                for (int j = 0; j < taps; ++j) {
+                    const double term = past[taps - 1 - j] * w[(size_t) c * taps + j];
+                    acc += term;
+                    mag += std::fabs(term);
+                }
+                if (with_dyn) {
+                    const int head = c * heads / channels;
+                    for (int lag = 0; lag < taps; ++lag) {
+                        const double term = past[lag] * dyn[((size_t) t * heads + head) * taps + lag];
+                        acc += term;
+                        mag += std::fabs(term);
+                    }
+                }
+                const double ref = (past[0] + acc) * norm;
+                worst = std::max(worst, std::fabs(ref - out[(size_t) t * channels + c]) /
+                                           (std::fabs(past[0]) + mag + 1e-3));
+            }
+        check(worst < 2e-6, with_dyn ? "ink_conv with dyn (channels=6, taps=4)"
+                                     : "ink_conv (channels=6, taps=4, rows=5)", worst);
+
+        double worst_state = 0;
+        for (int k = 0; k < keep; ++k)
+            for (int c = 0; c < channels; ++c) {
+                const double ref = seq[(size_t) (rows + k) * channels + c];   // the last keep rows of the sequence
+                worst_state = std::max(worst_state, std::fabs(ref - st_got[(size_t) k * channels + c]) /
+                                                       (std::fabs(ref) + 1e-3));
+            }
+        check(worst_state < 1e-6, with_dyn ? "ink_conv state with dyn" : "ink_conv state", worst_state);
+    }
+
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

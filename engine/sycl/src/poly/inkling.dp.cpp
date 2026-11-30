@@ -298,4 +298,62 @@ void ink_gate_norm_q8(const float* cur, const float* msg, const float* gain, con
     ink_gate_norm_q8_rows(cur, msg, gain, forget, out, w, y, q8, n, 1, eps, stream);
 }
 
+
+// ---- ink_conv: the causal short convolution with its residual
+//
+// conv_value()'s arithmetic, read off inkling2.cu:
+//   past[k] = x[t - k], or the state's row (taps - 1 + t - k) when that is before the call
+//   acc     = sum_j past[taps - 1 - j] * w[c * taps + j]           (a channel's taps weights)
+//   acc    += sum_lag past[lag] * dyn[(t * heads + head) * taps + lag]   (with a dynamic term, head = c * heads / channels)
+//   out[t][c] = (past[0] + acc) * norm,  norm = 1 / sqrt((dyn ? 2 : 1) * taps + 1)
+// and the state is left holding the call's last taps - 1 inputs, oldest first (conv_state_at).
+namespace {
+constexpr int kMaxTaps = 8;   // conv_value()'s past[8]
+}
+
+void ink_conv(const float* x, float* state, const float* w, const float* dyn, float* out, int channels, int heads,
+              int taps, int rows, void* stream, float* snap, size_t snap_stride, unsigned snap_bits) {
+    if (taps < 1 || taps > kMaxTaps) throw std::invalid_argument("ink_conv: 1 to 8 taps");
+    if (rows <= 0 || channels <= 0) return;
+    if (snap || snap_bits) throw std::invalid_argument("SYCL ink_conv: window snapshots");
+    const float norm = 1.0f / sycl::sqrt((float) ((dyn ? 2 : 1) * taps + 1));
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) rows * (size_t) channels), [=](sycl::id<1> id) {
+        const int t = (int) (id[0] / (size_t) channels);
+        const int c = (int) (id[0] % (size_t) channels);
+        float past[kMaxTaps];
+        for (int k = 0; k < taps; ++k) {
+            const int u = t - k;
+            past[k] = u >= 0 ? x[(size_t) u * channels + c] : state[(size_t) (taps - 1 + u) * channels + c];
+        }
+        float acc = 0.0f;
+        for (int j = 0; j < taps; ++j) acc += past[taps - 1 - j] * w[(size_t) c * taps + j];
+        if (dyn) {
+            const int head = c * heads / channels;
+            const float* d = dyn + ((size_t) t * heads + head) * (size_t) taps;
+            for (int lag = 0; lag < taps; ++lag) acc += past[lag] * d[lag];
+        }
+        out[(size_t) t * channels + c] = (past[0] + acc) * norm;
+    });
+    // the state after the call, in place: a channel's write at k never hides a read at rows - keep + k
+    ink_conv_state_update(x, state, channels, taps, rows, nullptr, 0, 0, stream);
+}
+
+void ink_conv_state_update(const float* x, float* state, int channels, int taps, int rows, float* snap,
+                           size_t snap_stride, unsigned snap_bits, void* stream) {
+    if (rows <= 0 || channels <= 0) return;
+    if (snap || snap_bits) throw std::invalid_argument("SYCL ink_conv_state_update: window snapshots");
+    const int keep = taps - 1;
+    if (keep <= 0) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) channels), [=](sycl::id<1> id) {
+        const int c = (int) id[0];
+        for (int k = 0; k < keep; ++k) {
+            const int u = rows - keep + k;
+            state[(size_t) k * channels + c] =
+                u >= 0 ? x[(size_t) u * channels + c] : state[(size_t) (keep + u) * channels + c];
+        }
+    });
+}
+
 }  // namespace strata::poly
