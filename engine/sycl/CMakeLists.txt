@@ -716,34 +716,46 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
 endif()
 
 # --- strata-poly on SYCL: the shared host in src/poly, this tree's device runtime, its kernel layer -----------------
-# Include order is load-bearing here and the reason this target does not use strata_includes: sycl_compat must come
-# first (its cuda_runtime.h is where the shared host's CUDA names resolve), then STRATA_ROOT/include, whose
+# Include order is load-bearing here and the reason these targets do not use strata_includes: sycl_compat must come
+# first (its cuda_runtime.h and cuda.h are where the shared host's CUDA names resolve), then STRATA_ROOT/include, whose
 # strata/kernels/native_mmvq.hpp the poly host was written against, and only then this tree's include/, whose copy of
 # that header (the ESIMD/DPAS variants the strata engine uses) would hide it.  Metal has no strata/kernels directory,
 # which is why only this backend has to say it.
-#
-# The host files are the ones metal/CMakeLists.txt's strata-poly target compiles, so the two backends run the same
-# sources; the kernel layer is src/poly/{kernels,unported}.dp.cpp.
-add_executable(strata-poly-sycl
-  ${STRATA_ROOT}/src/poly/main.cpp ${STRATA_ROOT}/src/poly/engine.cpp ${STRATA_ROOT}/src/poly/qwen35.cpp
-  ${STRATA_ROOT}/src/poly/gemma4.cpp ${STRATA_ROOT}/src/poly/lfm2moe.cpp ${STRATA_ROOT}/src/poly/glm5next.cpp
-  ${STRATA_ROOT}/src/poly/deepseek4.cpp ${STRATA_ROOT}/src/poly/flint.cpp ${STRATA_ROOT}/src/poly/kolibri1.cpp
-  ${STRATA_ROOT}/src/poly/inkling2.cpp ${STRATA_ROOT}/src/poly/inkling2_pictures.cpp
-  ${STRATA_ROOT}/src/poly/cpu_experts.cpp ${STRATA_ROOT}/src/poly/spill.cpp ${STRATA_ROOT}/src/poly/expert_card.cpp ${STRATA_ROOT}/src/poly/laguna.cpp
-  ${STRATA_ROOT}/src/platform/memory.cpp
-  ${STRATA_ROOT}/src/core/conversation_memory.cpp ${STRATA_ROOT}/src/core/conversation_file.cpp
-  ${STRATA_ROOT}/src/spec/draft_policy.cpp ${STRATA_ROOT}/src/spec/suffix_drafter.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/gpu_runtime.dp.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels.dp.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/unported.dp.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_stubs.dp.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_kernels.dp.cpp)
-target_include_directories(strata-poly-sycl PRIVATE
+set(_poly_sycl_includes
   ${CMAKE_CURRENT_SOURCE_DIR}/include/sycl_compat
   ${STRATA_ROOT}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${STRATA_ROOT}/src/poly
   ${STRATA_ROOT}/src
   ${CMAKE_CURRENT_SOURCE_DIR}/src)   # poly/stream.hpp
-target_link_libraries(strata-poly-sycl PRIVATE Threads::Threads strata_quant strata_kernels_cpu strata_core strata_spec)
+
+# the kernel layer and the device runtime, as a library so the parity test runs the same code the engine does
+add_library(strata_poly_sycl_kernels STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/gpu_runtime.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/unported.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_stubs.dp.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_kernels.dp.cpp)
+target_include_directories(strata_poly_sycl_kernels PUBLIC ${_poly_sycl_includes})
+
+# the shared host is the same list metal/CMakeLists.txt's strata-poly target compiles
+add_executable(strata-poly-sycl
+  ${STRATA_ROOT}/src/poly/main.cpp ${STRATA_ROOT}/src/poly/engine.cpp ${STRATA_ROOT}/src/poly/qwen35.cpp
+  ${STRATA_ROOT}/src/poly/gemma4.cpp ${STRATA_ROOT}/src/poly/lfm2moe.cpp ${STRATA_ROOT}/src/poly/glm5next.cpp
+  ${STRATA_ROOT}/src/poly/deepseek4.cpp ${STRATA_ROOT}/src/poly/flint.cpp ${STRATA_ROOT}/src/poly/kolibri1.cpp
+  ${STRATA_ROOT}/src/poly/inkling2.cpp ${STRATA_ROOT}/src/poly/inkling2_pictures.cpp
+  ${STRATA_ROOT}/src/poly/cpu_experts.cpp ${STRATA_ROOT}/src/poly/spill.cpp ${STRATA_ROOT}/src/poly/expert_card.cpp
+  ${STRATA_ROOT}/src/poly/laguna.cpp
+  ${STRATA_ROOT}/src/platform/memory.cpp
+  ${STRATA_ROOT}/src/core/conversation_memory.cpp ${STRATA_ROOT}/src/core/conversation_file.cpp
+  ${STRATA_ROOT}/src/spec/draft_policy.cpp ${STRATA_ROOT}/src/spec/suffix_drafter.cpp)
+target_include_directories(strata-poly-sycl PRIVATE ${_poly_sycl_includes})
+target_link_libraries(strata-poly-sycl PRIVATE strata_poly_sycl_kernels Threads::Threads strata_quant
+  strata_kernels_cpu strata_core strata_spec)
+
+# the kernels against the host's own arithmetic (kernels_parity_test.cpp); skipped (77) on a machine with no card
+add_executable(poly_kernels_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels_parity_test.cpp)
+target_link_libraries(poly_kernels_parity PRIVATE strata_poly_sycl_kernels Threads::Threads)
+add_test(NAME poly_kernels_parity COMMAND poly_kernels_parity)
+set_tests_properties(poly_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)

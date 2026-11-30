@@ -37,8 +37,10 @@ template <typename W, bool BF16> void gemv_impl(const W* w, const float* x, floa
     if (n_in <= 0 || n_out <= 0 || rows <= 0) return;
     const int groups = rows_per_x > 0 ? (n_out + rows_per_x - 1) / rows_per_x : n_out;
     sycl::queue& q = q_of(stream);
-    q.parallel_for(sycl::range<2>((size_t) n_out, (size_t) rows), [=](sycl::id<2> id) {
-        const size_t o = id[0], t = id[1];
+    // 1-D only: with GGML_SYCL's forced sub-group of 32, a 2-D range lets the runtime pick a local size whose
+    // fastest-varying dimension is `rows` (3 here), which cannot form a sub-group at all - the launch never completes
+    q.parallel_for(sycl::range<1>((size_t) n_out * (size_t) rows), [=](sycl::id<1> id) {
+        const size_t o = id[0] % (size_t) n_out, t = id[0] / (size_t) n_out;
         const W* wr = w + o * (size_t) n_in;
         const float* xr = x + (t * (size_t) groups + o / (size_t) rows_per_x) * (size_t) n_in;
         float acc = 0.0f;
@@ -132,7 +134,9 @@ void rms_norm_impl(const float* x, const float* w, float* y, int n, int rows, fl
         const float* xr = x + row * (size_t) n;
         float s = 0.0f;
         for (int i = lane; i < n; i += 32) s += xr[i] * xr[i];
-        for (int off = 16; off > 0; off >>= 1) s += sycl::shift_group_left(sg, s, off);
+        // reduce_over_group, not a hand-rolled butterfly: shift_group_left reads past the group for the upper lanes,
+        // and every lane needs the whole sum here (the scale multiplies its own run of values)
+        s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
         const float scale = 1.0f / sycl::sqrt(s / (float) n + eps);
         float* yr = y + row * (size_t) stride;
         for (int i = lane; i < n; i += 32) {
@@ -213,12 +217,12 @@ void scale_rows(float* y, int64_t ld, int width, int rows, const int32_t* place,
                 void* stream) {
     if (width <= 0 || rows <= 0) return;
     sycl::queue& q = q_of(stream);
-    q.parallel_for(sycl::range<2>((size_t) width, (size_t) rows), [=](sycl::id<2> id) {
-        const int r = (int) id[1];
+    q.parallel_for(sycl::range<1>((size_t) width * (size_t) rows), [=](sycl::id<1> id) {
+        const size_t i = id % (size_t) width, r = id / (size_t) width;
         const float f = factor[r];
         if (f == 1.0f) return;
-        const int64_t row = place ? place[r] : r;
-        float& v = y[row * ld + id[0]];
+        const int64_t row = place ? place[r] : (int64_t) r;
+        float& v = y[row * ld + (int64_t) i];
         v = divide ? v / f : v * f;
     });
 }
@@ -254,8 +258,8 @@ void softcap(float* x, size_t n, float cap, void* stream) {
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
     if (n <= 0 || rows <= 0) return;
     sycl::queue& q = q_of(stream);
-    q.parallel_for(sycl::range<2>((size_t) n, (size_t) rows), [=](sycl::id<2> id) {
-        const size_t i = id[0], t = id[1];
+    q.parallel_for(sycl::range<1>((size_t) n * (size_t) rows), [=](sycl::id<1> id) {
+        const size_t i = id % (size_t) n, t = id / (size_t) n;
         float s = acc[t * (size_t) n + i];
         for (int k = 0; k < n_used; ++k) {
             s += w[t * (size_t) n_used + k] * x[(t * (size_t) n_used + k) * (size_t) n + i];
