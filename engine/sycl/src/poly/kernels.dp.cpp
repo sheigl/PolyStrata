@@ -35,14 +35,17 @@ inline float bf16_to_float(uint16_t h) {
 template <typename W, bool BF16> void gemv_impl(const W* w, const float* x, float* y, int n_in, int n_out,
                                              int rows_per_x, int rows, void* stream) {
     if (n_in <= 0 || n_out <= 0 || rows <= 0) return;
-    const int groups = rows_per_x > 0 ? (n_out + rows_per_x - 1) / rows_per_x : n_out;
+    // kernels.cu divides with floor: n_out / rows_per_x input rows a token, whatever is left of n_out reads the last
+    // one.  A ceil here read one row past the caller's buffer whenever rows_per_x did not divide n_out.
+    const int groups = rows_per_x > 0 ? n_out / rows_per_x : n_out;
     sycl::queue& q = q_of(stream);
     // 1-D only: with GGML_SYCL's forced sub-group of 32, a 2-D range lets the runtime pick a local size whose
     // fastest-varying dimension is `rows` (3 here), which cannot form a sub-group at all - the launch never completes
     q.parallel_for(sycl::range<1>((size_t) n_out * (size_t) rows), [=](sycl::id<1> id) {
         const size_t o = id[0] % (size_t) n_out, t = id[0] / (size_t) n_out;
         const W* wr = w + o * (size_t) n_in;
-        const float* xr = x + (t * (size_t) groups + o / (size_t) rows_per_x) * (size_t) n_in;
+        const size_t g = (size_t) groups > 0 ? (size_t) groups : 1;
+        const float* xr = x + (t * g + o / (size_t) rows_per_x) * (size_t) n_in;
         float acc = 0.0f;
         for (int i = 0; i < n_in; ++i) {
             const float wv = BF16 ? bf16_to_float((uint16_t) wr[i]) : (float) wr[i];
@@ -74,11 +77,13 @@ void blas_destroy(void* blas) { delete static_cast<BlasImpl*>(blas); }
 
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     gemv_impl<float, false>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+    gpu::sync_check(stream, "gemv_f32");
 }
 
 void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows,
                void* stream) {
     gemv_impl<uint16_t, true>(w, x, y, n_in, n_out, rows_per_x, rows, stream);
+    gpu::sync_check(stream, "gemv_bf16");
 }
 
 void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
@@ -150,11 +155,13 @@ void rms_norm_impl(const float* x, const float* w, float* y, int n, int rows, fl
 
 void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride) {
     rms_norm_impl(x, w, y, n, rows, eps, stream, y_stride);
+    gpu::sync_check(stream, "rms_norm");
 }
 
 void rms_norm_many(const float* const* x, const float* const* w, float* const* y, int count, int n, int rows, float eps,
                    void* stream) {
     for (int c = 0; c < count; ++c) rms_norm_impl(x[c], w[c], y[c], n, rows, eps, stream, 0);
+    gpu::sync_check(stream, "rms_norm_many");
 }
 
 void layer_norm(const float* x, const float* w, const float* b, float* y, int n, int rows, float eps, void* stream) {

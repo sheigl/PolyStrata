@@ -154,9 +154,10 @@ def emit(path: str, decls, exclude: str, comment: str, includes: str, inkling: b
         todo.append(d)
     body = [HEAD.format(comment=comment, includes=includes)]
     for ret, name, params in todo:
-        # a query answers "no": fits, ok and supported are questions, and a backend without the path answers them
-        # instead of throwing (ink_kv8_ok() is the int8 KV caches Inkling opts into)
-        if inkling and name.endswith(("_fits", "_ok", "_supported")):
+        # a query answers "no": fits, ok and supported are questions, and a bool-returning entry point in this API is
+        # a fast-path gate its caller falls back from (ink_ctrl_down, ink_ctrl_up_gate) - throwing there would take
+        # down a call that has a path without it
+        if inkling and (name.endswith(("_fits", "_ok", "_supported")) or ret == "bool"):
             body.append(f"{ret} {name}({params}) {{ return false; }}\n")
         elif inkling and name.endswith(("_bytes", "_floats", "_scratch")):
             body.append(f"{ret} {name}({params}) {{ return 0; }}\n")

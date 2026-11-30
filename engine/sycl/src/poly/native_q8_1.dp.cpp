@@ -76,4 +76,50 @@ void native_quantize_q8_1_many(const float* const* x, void* const* x_q8_1, int c
     for (int j = 0; j < count; ++j) native_quantize_q8_1(x[j], x_q8_1[j], n_in, 1, stream);
 }
 
+
+void native_add_rms_norm_q8_1(float* x, const float* add, const float* w, float* y, void* y_q8_1, int n, int rows,
+                              float eps, int threads, void* stream) {
+    (void) threads;   // CUDA picks the block from it; this port sums a row with one sub-group (see the note above)
+    if (n <= 0 || n % kQ8K != 0) throw std::invalid_argument("native_add_rms_norm_q8_1: n must be a multiple of 32");
+    if (rows < 1) return;
+    const int blocks = n / kQ8K;
+    auto* q8 = static_cast<uint8_t*>(y_q8_1);
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int row = (int) (it.get_global_id(0) / 32);
+        float* xr = x + (size_t) row * (size_t) n;
+        float* yr = y + (size_t) row * (size_t) n;
+        uint8_t* qr = q8 + (size_t) row * (size_t) blocks * kBlockBytes;
+
+        // x keeps the sum, as axpy() adds it
+        if (add) {
+            const float* ar = add + (size_t) row * (size_t) n;
+            for (int i = lane; i < n; i += 32) xr[i] = xr[i] + ar[i];
+        }
+        float ss = 0.0f;
+        for (int i = lane; i < n; i += 32) ss += xr[i] * xr[i];
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const float scale = 1.0f / sycl::sqrt(ss / (float) n + eps);
+
+        for (int b = 0; b < blocks; ++b) {
+            const int i = b * 32 + lane;
+            const float yy = w ? xr[i] * scale * w[i] : xr[i] * scale;
+            yr[i] = yy;
+            const float amax = sycl::reduce_over_group(sg, sycl::fabs(yy), sycl::maximum<float>());
+            const float sum = sycl::reduce_over_group(sg, yy, sycl::plus<float>());
+            const float d = finite_half(amax / 127.0f);
+            int8_t code = 0;
+            if (amax != 0.0f) {
+                const float t = sycl::round(yy / d);
+                code = (int8_t) (t > 127.0f ? 127.0f : t < -127.0f ? -127.0f : t);
+            }
+            uint8_t* blk = qr + (size_t) b * kBlockBytes;
+            blk[4 + lane] = (uint8_t) code;
+            if (lane == 0) put_ds(blk, d, sum);
+        }
+    });
+}
+
 }  // namespace strata::kernels

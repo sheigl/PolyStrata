@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -56,7 +57,12 @@ struct Alloc {
 };
 
 thread_local Error t_last = kSuccess;
-Error fail(Error e) { t_last = e; return e; }
+void note_failure(Error e);   // defined below, where rt() and error_string() are in scope
+Error fail(Error e) {
+    t_last = e;
+    note_failure(e);
+    return e;
+}
 
 struct Runtime {
     std::vector<sycl::device> devices;
@@ -92,6 +98,14 @@ Error ensure() {
         return fail(kErrorMemoryAllocation);
     }
     return kSuccess;
+}
+
+/// the driver's own words, when STRATA_SYCL_VERBOSE=1: a launch that fails says nothing otherwise
+void note_failure(Error e) {
+    if (const char* v = std::getenv("STRATA_SYCL_VERBOSE"); v && v[0] == '1' && !rt().last_error.empty()) {
+        std::fprintf(stderr, "strata-sycl: error %d: %s\n", (int) e, rt().last_error.c_str());
+        rt().last_error.clear();
+    }
 }
 
 sycl::queue& default_queue() {
@@ -140,6 +154,9 @@ Error do_copy(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s)
         } else {
             std::memcpy(buf, src, bytes);
             q.memcpy(dst, buf, bytes);
+            // the staging buffer is shared: it must not be reused or freed while this copy still reads it, and a
+            // caller that returns at once (cudaMemcpyAsync's contract) would do exactly that under the next call
+            q.wait();
         }
         return kSuccess;
     } catch (const sycl::exception& e) {
@@ -190,6 +207,8 @@ void* host_view(const void* p) {
 
 // ---- errors, devices
 
+
+
 Error get_last_error() {
     Error e = t_last;
     t_last = kSuccess;
@@ -237,7 +256,7 @@ Error device_synchronize() {
     try {
         for (auto& q : rt().queues) q->wait();
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error mem_get_info(size_t* free_b, size_t* total_b) {
@@ -250,7 +269,7 @@ Error mem_get_info(size_t* free_b, size_t* total_b) {
 #ifdef SYCL_EXT_INTEL_DEVICE_INFO
         try {
             free_mem = d.get_info<sycl::ext::intel::info::device::free_memory>();
-        } catch (const sycl::exception&) {
+        } catch (const sycl::exception& exc) { rt().last_error = exc.what();
             free_mem = total;
         }
 #endif
@@ -437,7 +456,7 @@ Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, si
         // every device shares one context, so the destination's queue can read the source pointer
         rt().queues[(size_t) dst_dev]->memcpy(dst, src, bytes);
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 // ---- streams, events
@@ -452,14 +471,14 @@ Error stream_create(Stream* s, unsigned) {
         auto* impl = new StreamImpl{std::move(q), r.current};
         *s = impl;
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorMemoryAllocation); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorMemoryAllocation); }
 }
 
 Error stream_destroy(Stream s) {
     if (!s) return kSuccess;
     try {
         s->q->wait();
-    } catch (const sycl::exception&) {
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what();
     }
     delete s;
     return kSuccess;
@@ -470,7 +489,7 @@ Error stream_synchronize(Stream s) {
     try {
         queue_of(s).wait();
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error stream_query(Stream s) {
@@ -478,7 +497,7 @@ Error stream_query(Stream s) {
     try {
         queue_of(s).wait();   // no portable "is it done" without an event to ask
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error stream_wait_event(Stream s, Event e, unsigned) {
@@ -489,7 +508,7 @@ Error stream_wait_event(Stream s, Event e, unsigned) {
         std::vector<sycl::event> deps{e->ev};
         queue_of(s).ext_oneapi_submit_barrier(deps);
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error launch_host_func(Stream s, HostFn fn, void* arg) {
@@ -498,7 +517,7 @@ Error launch_host_func(Stream s, HostFn fn, void* arg) {
     try {
         queue_of(s).submit([&](sycl::handler& h) { h.host_task([fn, arg] { fn(arg); }); });
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error event_create(Event* e, unsigned) {
@@ -522,7 +541,7 @@ Error event_record(Event e, Stream s) {
         e->ev = q.ext_oneapi_submit_barrier();
         e->recorded = true;
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error event_query(Event e) {
@@ -530,7 +549,7 @@ Error event_query(Event e) {
     try {
         const auto st = e->ev.get_info<sycl::info::event::command_execution_status>();
         return st == sycl::info::event_command_status::complete ? kSuccess : kNotReady;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error event_synchronize(Event e) {
@@ -538,7 +557,7 @@ Error event_synchronize(Event e) {
     try {
         e->ev.wait();
         return kSuccess;
-    } catch (const sycl::exception&) { return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error event_elapsed_ms(float* ms, Event a, Event b) {
@@ -559,7 +578,7 @@ Error end_capture(Stream s, Graph* g) {
         // the caller may have submitted work between begin_capture() failing and this call
         try {
             s->q->wait();
-        } catch (const sycl::exception&) {
+        } catch (const sycl::exception& exc) { rt().last_error = exc.what();
         }
     }
     return fail(kErrorUnsupported);

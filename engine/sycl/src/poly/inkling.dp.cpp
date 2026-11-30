@@ -336,6 +336,7 @@ void ink_conv(const float* x, float* state, const float* w, const float* dyn, fl
         out[(size_t) t * channels + c] = (past[0] + acc) * norm;
     });
     // the state after the call, in place: a channel's write at k never hides a read at rows - keep + k
+    gpu::sync_check(stream, "ink_conv");
     ink_conv_state_update(x, state, channels, taps, rows, nullptr, 0, 0, stream);
 }
 
@@ -353,6 +354,249 @@ void ink_conv_state_update(const float* x, float* state, int channels, int taps,
             state[(size_t) k * channels + c] =
                 u >= 0 ? x[(size_t) u * channels + c] : state[(size_t) (keep + u) * channels + c];
         }
+    });
+}
+
+
+// ---- ink_gate: out = cur - tanh(forget) * cur + tanh(gain) * msg  (out may be cur)
+void ink_gate_set(const float* const* cur, const float* const* msg, const float* const* gain,
+                  const float* const* forget, float* const* out, int count, size_t n, void* stream) {
+    if (count < 1 || count > 3) throw std::invalid_argument("ink_gate_set: 1 to 3 gates");
+    if (n == 0) return;
+    Ptrs3 c{}, m{}, g{}, f{}, o{};
+    for (int j = 0; j < count; ++j) {
+        c.x[j] = cur[j];
+        m.x[j] = msg[j];
+        g.x[j] = gain[j];
+        f.x[j] = forget[j];
+        o.y[j] = out[j];
+    }
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) count * n), [=](sycl::id<1> id) {
+        const int j = (int) (id[0] / n);
+        const size_t i = id[0] % n;
+        const float cv = c.x[j][i];
+        o.y[j][i] = cv - sycl::tanh(f.x[j][i]) * cv + sycl::tanh(g.x[j][i]) * m.x[j][i];
+    });
+}
+
+void ink_gate(const float* cur, const float* msg, const float* gain, const float* forget, float* out, size_t n,
+              void* stream) {
+    ink_gate_set(&cur, &msg, &gain, &forget, &out, 1, n, stream);
+}
+
+
+// ---- ink_qkv_win: the K/V convolutions, then the per-head clips and the cache store
+//
+// inkling2.cu's HIP path does the same in two steps: ink_conv_few for K and V, then ink_clips_kernel, which for each
+// (row, head) either clips a head (clip_head) or RMS-norms it (rms_head) and then stores a cache row.  The four sets:
+//   Q: clip with q_scale, qk_thr, alpha, floor        K: clip with qk_thr (no scale, alpha 0, floor 1) into `keys`
+//   V: head RMS with eps, into `vals`                 R: clip with r_scale, rel_thr, alpha, floor (n_rel values)
+// clip_head: y = x * scale; f = min(thr / (sqrt(sum y^2) + 1e-6), 1); with alpha, f *= 1 + alpha * log(max(1, (p+1)/floor));
+// x = y * f, with p = at ? at[2 * row] : pos + row.  rms_head: f = 1/sqrt(sum x^2 / dim + eps); x *= f.
+// A cache row is (at ? at[0] : pos) + row, or that modulo `ring`, and the store is halves only.
+namespace {
+
+/// one clip set: a work-group of 32 a (row, head)
+void clip_set_launch(float* x, const float* scale, float thr, float alpha, float floor_, bool rms, float eps, int dim,
+                     int heads, int rows, const long long* at, int64_t pos, uint16_t* cache, int ring, void* stream) {
+    if (dim <= 0 || heads <= 0 || rows <= 0 || !x) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::nd_range<1>((size_t) rows * (size_t) heads * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int flat = (int) (it.get_global_id(0) / 32);
+        const int head = flat % heads, row = flat / heads;
+        float* v = x + ((size_t) row * heads + head) * (size_t) dim;
+        if (rms) {
+            float ss = 0.0f;
+            for (int i = lane; i < dim; i += 32) ss += v[i] * v[i];
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            const float f = 1.0f / sycl::sqrt(ss / (float) dim + eps);
+            for (int i = lane; i < dim; i += 32) v[i] *= f;
+        } else {
+            const float* sc = scale ? scale + (size_t) head * (size_t) dim : nullptr;
+            float ss = 0.0f;
+            for (int i = lane; i < dim; i += 32) {
+                const float y = sc ? v[i] * sc[i] : v[i];
+                ss += y * y;
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            float f = sycl::fmin(thr / (sycl::sqrt(ss) + 1e-6f), 1.0f);
+            if (alpha > 0.0f) {
+                const int64_t p = at ? at[2 * row] : pos + row;
+                f *= 1.0f + alpha * sycl::log(sycl::fmax(1.0f, (float) (p + 1) / floor_));
+            }
+            for (int i = lane; i < dim; i += 32) v[i] = (sc ? v[i] * sc[i] : v[i]) * f;
+        }
+        if (!cache) return;
+        int64_t cell = (at ? at[0] : pos) + row;
+        if (ring > 0) cell %= ring;
+        uint16_t* to = cache + (size_t) cell * (size_t) heads * (size_t) dim + (size_t) head * (size_t) dim;
+        for (int i = lane; i < dim; i += 32) to[i] = to_half(v[i]);
+    });
+}
+
+}  // namespace
+
+void ink_qkv_win(const InkQkv& a, int rows, float* ksnap, float* vsnap, size_t snap_stride, unsigned snap_bits,
+                 void* stream) {
+    if (a.dim > 128 || a.n_rel > 128 || a.taps < 2 || a.taps > 8 || a.n_kv < 1 || rows < 1 || rows > 8)
+        throw std::invalid_argument("ink_qkv_win: heads of up to 128 values, 2 to 8 taps, 1 to 8 rows");
+    if (a.kv8 || a.kvq8) throw std::invalid_argument("SYCL ink_qkv_win: the FP8 or Q8_0 caches");
+    if (ksnap || vsnap || snap_bits) throw std::invalid_argument("SYCL ink_qkv_win: window snapshots");
+    const int channels = a.n_kv * a.dim;
+    ink_conv(a.kraw, a.kstate, a.kw, a.kdyn, a.k, channels, a.n_kv, a.taps, rows, stream);
+    ink_conv(a.vraw, a.vstate, a.vw, a.vdyn, a.v, channels, a.n_kv, a.taps, rows, stream);
+    gpu::sync_check(stream, "ink_conv K");
+    clip_set_launch(a.q, a.q_scale, a.qk_thr, a.alpha, a.floor, false, a.eps, a.dim, a.n_head, rows, a.at, a.pos,
+                    nullptr, 0, stream);
+    gpu::sync_check(stream, "ink_qkv_win Q clip");
+    clip_set_launch(a.k, nullptr, a.qk_thr, 0.0f, 1.0f, false, a.eps, a.dim, a.n_kv, rows, a.at, a.pos, a.keys, a.ring,
+                    stream);
+    gpu::sync_check(stream, "ink_qkv_win K clip");
+    clip_set_launch(a.v, nullptr, 0.0f, 0.0f, 1.0f, true, a.eps, a.dim, a.n_kv, rows, a.at, a.pos, a.vals, a.ring,
+                    stream);
+    gpu::sync_check(stream, "ink_qkv_win V clip");
+    if (a.r && a.n_rel > 0) {
+        clip_set_launch(a.r, a.r_scale, a.rel_thr, a.alpha, a.floor, false, a.eps, a.n_rel, a.n_head, rows, a.at, a.pos,
+                        nullptr, 0, stream);
+    }
+}
+
+void ink_qkv(const InkQkv& a, void* stream) {
+    ink_qkv_win(a, 1, nullptr, nullptr, 0, 0, stream);
+}
+
+
+// ---- ink_attend: the model's attention, which is attend_batch() with a relative-position bias
+//
+// attend()'s tail: the attention output v = total * inv, then v *= sigmoid(gate) where a gate is given
+// (ink_mul_sigmoid_kernel's), then the row quantized into a.q8 as q8_put does it - one flat image of
+// rows * n_head * dim values, so a 32-value block never crosses a head when dim is a multiple of 32.
+void ink_attend(const InkAttn& a, void* stream) {
+    if (a.rows <= 0) return;
+    if (a.at) throw std::invalid_argument("SYCL ink_attend: positions on the card");
+    if (a.kv8) throw std::invalid_argument("SYCL ink_attend: the FP8 caches");
+    if (a.kvq8) throw std::invalid_argument("SYCL ink_attend: the Q8_0 caches");
+    AttnBias b;
+    b.r = a.r;
+    b.sink = a.sink;
+    b.table = a.rel_bias;
+    b.n_rel = a.n_rel;
+    b.extent = a.extent;
+    const bool use_bias = a.r && a.sink && a.rel_bias && a.n_rel > 0 && a.extent > 0;
+    attend_batch(nullptr, a.q, a.keys, a.vals, a.pos, a.rows, a.score, a.score_n, nullptr, a.out, a.dim, a.n_head,
+                 a.n_kv, a.scale, stream, a.window, a.ring, false, {}, {}, nullptr, nullptr, 0, nullptr, nullptr,
+                 use_bias ? &b : nullptr);
+    if (a.gate) {
+        const size_t n = (size_t) a.rows * (size_t) a.n_head * (size_t) a.dim;
+        sycl::queue& qd = q_of(stream);
+        qd.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+            a.out[id[0]] *= 1.0f / (1.0f + sycl::exp(-a.gate[id[0]]));
+        });
+    }
+    if (a.q8) {
+        const int n = a.rows * a.n_head * a.dim;
+        if (n % 32 == 0) strata::kernels::native_quantize_q8_1(a.out, a.q8, n, 1, stream);
+    }
+}
+
+
+// ---- ink_conv_few: ink_conv() of one or two jobs, then the stream's acc/keep update
+//
+// ink_conv_few_kernel: each job's rows through conv_value (ink_conv does that, states included), then per channel and
+// token what the stream does with the result - mode 0 adds y * a to acc, mode 1 saves acc into keep and then sets it,
+// any other mode sets it.  The rows of a channel are taken in order, as the kernel's thread does.
+void ink_conv_few(const InkConv& a, const InkConv& b, int channels, int heads, int taps, int rows, void* stream,
+                  size_t snap_stride, unsigned snap_bits) {
+    if (snap_bits || a.snap || b.snap) throw std::invalid_argument("SYCL ink_conv_few: window snapshots");
+    if (rows <= 0 || channels <= 0) return;
+    const auto job = [&](const InkConv& j) {
+        ink_conv(j.x, j.state, j.w, j.dyn, j.out, channels, heads, taps, rows, stream);
+        if (!j.acc) return;
+        sycl::queue& qd = q_of(stream);
+        qd.parallel_for(sycl::range<1>((size_t) channels), [=](sycl::id<1> id) {
+            const int c = (int) id[0];
+            for (int t = 0; t < rows; ++t) {
+                const size_t i = (size_t) t * channels + c;
+                const float y = j.out[i];
+                if (j.mode == 0) {
+                    j.acc[i] = j.acc[i] + y * j.a;
+                } else {
+                    if (j.mode == 1 && j.keep) j.keep[i] = j.acc[i];
+                    j.acc[i] = y;
+                }
+            }
+        });
+    };
+    job(a);
+    if (b.x) job(b);
+}
+
+
+// ---- ink_conv_add: one token's convolution, then the stream's acc/keep update
+//
+// conv_add_at(): conv_value() for the call's single row with no dynamic term and one head (ink_conv does it), the
+// state after the token, then mode 0 adds y * a to acc, mode 1 saves acc into keep and sets it, any other sets it.
+void ink_conv_add(const float* x, float* state, const float* w, float* out, float* acc, float* keep, float a, int mode,
+                  int channels, int taps, void* stream) {
+    if (channels <= 0) return;
+    ink_conv(x, state, w, nullptr, out, channels, 1, taps, 1, stream);
+    if (!acc) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) channels), [=](sycl::id<1> id) {
+        const size_t c = id[0];
+        const float y = out[c];
+        if (mode == 0) {
+            acc[c] = acc[c] + y * a;
+        } else {
+            if (mode == 1 && keep) keep[c] = acc[c];
+            acc[c] = y;
+        }
+    });
+}
+
+
+// ---- the small elementwise kernels the layer uses between products
+//
+// ink_softcap: a row's first n_keep logits become cap * tanh(x / cap), the rest -infinity, so the sampler cannot pick
+// them.  ink_loopcd_extrap: dst += omega * (dst - ref).  ink_mul_sigmoid: x *= sigmoid(gate).  ink_store_ring: a
+// token's row of n values into the fp16 cache at (pos + t) % ring.
+void ink_softcap(float* logits, int n_keep, int n_all, int rows, float cap, void* stream) {
+    if (rows <= 0 || n_all <= 0) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) rows * (size_t) n_all), [=](sycl::id<1> id) {
+        const int i = (int) (id[0] % (size_t) n_all);
+        if (i < n_keep) logits[id[0]] = cap * sycl::tanh(logits[id[0]] / cap);
+        else logits[id[0]] = -INFINITY;
+    });
+}
+
+void ink_loopcd_extrap(float* dst, const float* ref, float omega, size_t n, void* stream) {
+    if (n == 0 || omega == 0.0f) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+        dst[id[0]] += omega * (dst[id[0]] - ref[id[0]]);
+    });
+}
+
+void ink_mul_sigmoid(float* x, const float* gate, size_t n, void* stream) {
+    if (n == 0) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+        x[id[0]] *= 1.0f / (1.0f + sycl::exp(-gate[id[0]]));
+    });
+}
+
+void ink_store_ring(const float* x, uint16_t* cache, int n, int64_t pos, int rows, int ring, void* stream) {
+    if (rows <= 0 || n <= 0 || ring <= 0) return;
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) rows * (size_t) n), [=](sycl::id<1> id) {
+        const int t = (int) (id[0] / (size_t) n);
+        const int i = (int) (id[0] % (size_t) n);
+        const int64_t cell = (pos + t) % ring;
+        cache[(size_t) cell * (size_t) n + i] = to_half(x[id[0]]);
     });
 }
 

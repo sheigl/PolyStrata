@@ -23,7 +23,6 @@ bool& pdl_scope() {
     static bool off = false;   // programmatic dependent launch is a CUDA 12.0 feature; nothing to scope here
     return off;
 }
-void native_add_rms_norm_q8_1(float* x, const float* add, const float* w, float* y, void* y_q8_1, int n, int rows, float eps, int threads, void* stream) { unported("native_add_rms_norm_q8_1"); }
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) { unported("native_mmvq"); }
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream) { unported("native_mmvq_ids"); }
 void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream) { unported("native_mmvq_ids_group"); }

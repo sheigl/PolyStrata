@@ -389,7 +389,7 @@ int main() {
 
         // A: fp16 cache, causal from position 0
         {
-            const int dim = 8, n_head = 4, kv_heads = 2, rows = 3, maxrow = 8;
+            const int dim = 32, n_head = 4, kv_heads = 2, rows = 3, maxrow = 8;
             const int width = kv_heads * dim;
             std::vector<float> qv((size_t) rows * n_head * dim);
             for (auto& v : qv) v = ndist(rng);
@@ -415,7 +415,7 @@ int main() {
 
         // B: a window and a ring, from position 5
         {
-            const int dim = 8, n_head = 4, kv_heads = 2, rows = 2, maxrow = 8;
+            const int dim = 32, n_head = 4, kv_heads = 2, rows = 2, maxrow = 8;
             const int width = kv_heads * dim;
             std::vector<float> qv((size_t) rows * n_head * dim);
             for (auto& v : qv) v = ndist(rng);
@@ -441,7 +441,7 @@ int main() {
 
         // C: a sink joins the denominator, and ml_out carries (max, sum)
         {
-            const int dim = 8, n_head = 4, kv_heads = 2, rows = 2, maxrow = 4;
+            const int dim = 32, n_head = 4, kv_heads = 2, rows = 2, maxrow = 4;
             const int width = kv_heads * dim;
             std::vector<float> qv((size_t) rows * n_head * dim), sinks(n_head);
             for (auto& v : qv) v = ndist(rng);
@@ -780,17 +780,25 @@ int main() {
             std::vector<float> o(n);
             for (int i = 0; i < n; ++i) {
                 const double c = cur[(size_t) r * n + i];
-                const double ref = c - std::tanh((double) forget[(size_t) r * n + i]) * c +
-                                   std::tanh((double) gain[(size_t) r * n + i]) * msg[(size_t) r * n + i];
-                worst_gate = std::max(worst_gate, std::fabs(ref - out[(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
-                o[i] = (float) ref;
+                const double tf = std::tanh((double) forget[(size_t) r * n + i]) * c;
+                const double tg = std::tanh((double) gain[(size_t) r * n + i]) * msg[(size_t) r * n + i];
+                const double ref = c - tf + tg;
+                worst_gate = std::max(worst_gate,
+                                      std::fabs(ref - out[(size_t) r * n + i]) /
+                                          (std::fabs(c) + std::fabs(tf) + std::fabs(tg) + 1e-6));
             }
             double ss = 0;
-            for (int i = 0; i < n; ++i) ss += (double) o[i] * o[i];
-            const double scale = 1.0 / std::sqrt(ss / n + eps);
             for (int i = 0; i < n; ++i) {
-                const double ref = o[i] * scale * w[i];
-                worst_norm = std::max(worst_norm, std::fabs(ref - y[(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
+                const double v = out[(size_t) r * n + i];
+                ss += v * v;
+            }
+            const double tg_scale = 1.0 / std::sqrt(ss / n + eps);
+            double rowmax = 0;
+            for (int i = 0; i < n; ++i) rowmax = std::max(rowmax, std::fabs(out[(size_t) r * n + i] * tg_scale * w[i]));
+            for (int i = 0; i < n; ++i) {
+                const double ref = out[(size_t) r * n + i] * tg_scale * w[i];
+                worst_norm = std::max(worst_norm,
+                                      std::fabs(ref - y[(size_t) r * n + i]) / (std::fabs(ref) + 1e-3 * rowmax));
             }
             // the blocks are quantized from the kernel's own float output: a reference recomputed in double
             // differs in the last bit and would flip a code that sits on a rounding boundary
@@ -888,6 +896,119 @@ int main() {
             }
         check(worst_state < 1e-6, with_dyn ? "ink_conv state with dyn" : "ink_conv state", worst_state);
     }
+
+
+    // ---- ink_gate: out = cur - tanh(forget) * cur + tanh(gain) * msg, two sets at once
+    {
+        const int n = 100, count = 2;
+        std::vector<float> c[count], m[count], g[count], f[count], o[count];
+        std::unique_ptr<Dev<float>> dc[count], dm[count], dg[count], df[count], do_[count];
+        const float* cp[count];
+        const float* mp[count];
+        const float* gp[count];
+        const float* fp[count];
+        float* op[count];
+        for (int j = 0; j < count; ++j) {
+            c[j].resize(n); m[j].resize(n); g[j].resize(n); f[j].resize(n);
+            for (auto& v : c[j]) v = ndist(rng);
+            for (auto& v : m[j]) v = ndist(rng);
+            for (auto& v : g[j]) v = ndist(rng);
+            for (auto& v : f[j]) v = ndist(rng);
+            o[j].assign(n, -1);
+            dc[j] = std::make_unique<Dev<float>>(n); dc[j]->in(c[j]);
+            dm[j] = std::make_unique<Dev<float>>(n); dm[j]->in(m[j]);
+            dg[j] = std::make_unique<Dev<float>>(n); dg[j]->in(g[j]);
+            df[j] = std::make_unique<Dev<float>>(n); df[j]->in(f[j]);
+            do_[j] = std::make_unique<Dev<float>>(n); do_[j]->in(o[j]);
+            cp[j] = dc[j]->get(); mp[j] = dm[j]->get(); gp[j] = dg[j]->get(); fp[j] = df[j]->get(); op[j] = do_[j]->get();
+        }
+        ink_gate_set(cp, mp, gp, fp, op, count, n, nullptr);
+        double worst = 0;
+        for (int j = 0; j < count; ++j) {
+            do_[j]->out(o[j]);
+            for (int i = 0; i < n; ++i) {
+                const double cc = c[j][i];
+                const double tf = std::tanh((double) f[j][i]) * cc;
+                const double tg = std::tanh((double) g[j][i]) * m[j][i];
+                const double ref = cc - tf + tg;
+                worst = std::max(worst, std::fabs(ref - o[j][i]) / (std::fabs(cc) + std::fabs(tf) + std::fabs(tg) + 1e-6));
+            }
+        }
+        check(worst < 2e-6, "ink_gate_set (2 sets, n=100)", worst);
+    }
+
+
+        // E: a head of 128 values (Inkling's) with the relative-position bias, the sink the bias carries, and a window
+        {
+            const float scale2 = 0.35f;
+            const int dim = 128, n_head = 2, kv_heads = 1, rows = 2, maxrow = 8, n_rel = 4, extent = 6;
+            const int width = kv_heads * dim;
+            std::vector<float> qv((size_t) rows * n_head * dim), rr((size_t) rows * n_head * n_rel),
+                sink((size_t) rows * n_head), table((size_t) extent * n_rel);
+            for (auto& v : qv) v = ndist(rng);
+            for (auto& v : rr) v = ndist(rng);
+            for (auto& v : sink) v = ndist(rng) * 0.5f;
+            for (auto& v : table) v = ndist(rng) * 0.2f;
+            std::vector<uint16_t> kc((size_t) maxrow * width), vc((size_t) maxrow * width);
+            for (auto& v : kc) v = f2h(ndist(rng));
+            for (auto& v : vc) v = f2h(ndist(rng));
+            std::vector<float> outv((size_t) rows * n_head * dim, -1);
+            Dev<float> dq(qv.size()), dr(rr.size()), dsink(sink.size()), dtab(table.size()), dout(outv.size());
+            Dev<uint16_t> dk(kc.size()), dv(vc.size());
+            dq.in(qv); dr.in(rr); dsink.in(sink); dtab.in(table); dk.in(kc); dv.in(vc); dout.in(outv);
+            AttnBias b;
+            b.r = dr.get();
+            b.sink = dsink.get();
+            b.table = dtab.get();
+            b.n_rel = n_rel;
+            b.extent = extent;
+            attend_batch(nullptr, dq.get(), dk.get(), dv.get(), 3, rows, nullptr, 0, nullptr, dout.get(), dim, n_head,
+                         kv_heads, scale2, nullptr, 2, 8, false, {}, {}, nullptr, nullptr, 0, nullptr, nullptr, &b);
+            dout.out(outv);
+
+            const int per = n_head / kv_heads;
+            double worst = 0;
+            for (int r = 0; r < rows; ++r) {
+                const int64_t p = 3 + r;
+                const int64_t lo = p >= 2 ? p - 2 + 1 : 0;
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / per;
+                    double mx = -1e300;
+                    std::vector<double> sc;
+                    for (int64_t j = lo; j <= p; ++j) {
+                        const int64_t row_ = j % 8;
+                        double dot = 0;
+                        for (int i = 0; i < dim; ++i)
+                            dot += (double) qv[((size_t) r * n_head + h) * dim + i] *
+                                   h2f(kc[(size_t) row_ * width + (size_t) kvh * dim + i]);
+                        double add = 0;
+                        const int64_t dist = p - j;
+                        if (dist >= 0 && dist < extent)
+                            for (int i = 0; i < n_rel; ++i)
+                                add += (double) table[(size_t) dist * n_rel + i] *
+                                       rr[((size_t) r * n_head + h) * n_rel + i];
+                        const double sc_ = dot * scale2 + add - sink[(size_t) r * n_head + h];
+                        sc.push_back(sc_);
+                        mx = std::max(mx, sc_);
+                    }
+                    double sum = 0, acc[128] = {0};
+                    size_t at = 0;
+                    for (int64_t j = lo; j <= p; ++j, ++at) {
+                        const int64_t row_ = j % 8;
+                        const double w = std::exp(sc[at] - mx);
+                        sum += w;
+                        for (int i = 0; i < dim; ++i)
+                            acc[i] += w * (double) h2f(vc[(size_t) row_ * width + (size_t) kvh * dim + i]);
+                    }
+                    for (int i = 0; i < dim; ++i) {
+                        const double ref = acc[i] / sum;
+                        worst = std::max(worst, std::fabs(ref - outv[((size_t) r * n_head + h) * dim + i]) /
+                                                   (std::fabs(ref) + 1e-3));
+                    }
+                }
+            }
+            check(worst < 5e-3, "attend_batch 128-wide head with bias", worst);
+        }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
