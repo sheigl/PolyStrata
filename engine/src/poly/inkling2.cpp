@@ -2018,6 +2018,35 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
                          : Kvq8{};
         };
         uint16_t* kw = kvq8_ ? (uint16_t*) kvw_ : nullptr;
+        // --dump-layers: the cache rows llama.cpp prints as cache_k/cache_v, head 0 (fp16 -> float here)
+        if (opt_.dump) {
+            const auto dump_half = [&](const char* name, const uint16_t* dev) {
+                std::vector<uint16_t> hb((size_t) head_dim_);
+                ck(cudaMemcpy(hb.data(), dev, (size_t) head_dim_ * sizeof(uint16_t), cudaMemcpyDeviceToHost), "dump");
+                double ssum = 0, sabs = 0;
+                float f0 = 0, f1 = 0, f2 = 0;
+                for (int i = 0; i < head_dim_; ++i) {
+                    const uint32_t bits = ((uint32_t) (hb[(size_t) i] & 0x8000u) << 16) |
+                                          ((uint32_t) (((hb[(size_t) i] >> 10) & 0x1Fu) + 112) << 23) |
+                                          ((uint32_t) (hb[(size_t) i] & 0x3FFu) << 13);
+                    float v;
+                    std::memcpy(&v, &bits, 4);
+                    ssum += v;
+                    sabs += std::fabs(v);
+                    if (i == 0) f0 = v;
+                    if (i == 1) f1 = v;
+                    if (i == 2) f2 = v;
+                }
+                std::fprintf(stderr, "dump pos=%lld blk=%d %-8s n=%d sum=%.6f abs=%.6f first=%.6f %.6f %.6f\n",
+                             (long long) pos_, il, name, head_dim_, ssum, sabs, f0, f1, f2);
+            };
+            dump_half("kcache0", S.keys);
+            dump_half("vcache0", S.vals);
+        }
+        dbg("q0", il, q_, head_dim_);
+        dbg("kraw0", il, kraw_, head_dim_);
+        dbg("vraw0", il, vraw_, head_dim_);
+        dbg("r0", il, rr_, n_rel_);
         attend_batch(blas_, q_, kvq8_ ? nullptr : S.keys, kvq8_ ? nullptr : S.vals, pos_, n, score_, score_n_, awork_,
                      att_, head_dim_, n_head_, n_kv_, a.scale, st_, a.window, a.ring, false, q8(S.keys), q8(S.vals),
                      kw, kw ? kw + kvw_halves_ : nullptr, kvw_halves_, zeros_, nullptr, &bias);
@@ -2027,8 +2056,38 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             a.q8 = xqo_;   // and the output quantized for wo
             att_q8 = true;
         }
+        if (opt_.dump) {
+            const auto dump_half2 = [&](const char* name, const uint16_t* dev) {
+                std::vector<uint16_t> hb((size_t) head_dim_);
+                ck(cudaMemcpy(hb.data(), dev, (size_t) head_dim_ * sizeof(uint16_t), cudaMemcpyDeviceToHost), "dump");
+                double ssum = 0, sabs = 0;
+                float f0 = 0, f1 = 0, f2 = 0;
+                for (int i = 0; i < head_dim_; ++i) {
+                    const uint32_t bits = ((uint32_t) (hb[(size_t) i] & 0x8000u) << 16) |
+                                          ((uint32_t) (((hb[(size_t) i] >> 10) & 0x1Fu) + 112) << 23) |
+                                          ((uint32_t) (hb[(size_t) i] & 0x3FFu) << 13);
+                    float v;
+                    std::memcpy(&v, &bits, 4);
+                    ssum += v;
+                    sabs += std::fabs(v);
+                    if (i == 0) f0 = v;
+                    if (i == 1) f1 = v;
+                    if (i == 2) f2 = v;
+                }
+                std::fprintf(stderr, "dump pos=%lld blk=%d %-8s n=%d sum=%.6f abs=%.6f first=%.6f %.6f %.6f\n",
+                             (long long) pos_, il, name, head_dim_, ssum, sabs, f0, f1, f2);
+            };
+            dump_half2("kcache0", S.keys);
+            dump_half2("vcache0", S.vals);
+        }
+
+        dbg("q0", il, q_, head_dim_);
+        dbg("kraw0", il, kraw_, head_dim_);
+        dbg("vraw0", il, vraw_, head_dim_);
+        dbg("r0", il, rr_, n_rel_);
         ink_attend(a, st_);
     }
+    dbg("attraw", il, att_, n_head_ * head_dim_);   // llama.cpp's kqv_out-0: the attention before wo
     lin(B.wo, att_, aoraw_, n, att_q8 ? xqo_ : nullptr);
     // the first layer of a block starts a new stream from the attention's output; the one it had joins the mixes
 #if defined(STRATA_GPU_METAL)
