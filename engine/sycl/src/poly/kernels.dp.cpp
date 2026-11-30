@@ -268,4 +268,102 @@ void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int 
     });
 }
 
+
+// ---- routing: the top-n_used experts of a token and their weights
+//
+// kernels.cu's route_kernel: a lane holds the experts lane + k * 32, the reductions are its butterfly
+// (__shfl_xor_sync over 16, 8, 4, 2, 1, in that order), and a tie between two equally likely experts goes to the
+// smaller id.  Mirrored here with permute_group_by_xor so the sums come out in the same order, and the weights to
+// the same bits.
+void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
+                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+    if (rows <= 0) return;
+    constexpr int kPer = 16;   // experts a lane: up to 512
+    if (n_expert > kPer * 32 || n_used > 32) {
+        throw std::invalid_argument("route_rows: more than 512 experts, or more than 32 a token");
+    }
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = (int) it.get_local_id(0);
+        const int row = (int) (it.get_global_id(0) / 32);
+        const float* lg = logits + (size_t) row * (size_t) n_expert;
+        float p[kPer], pick[kPer];
+        float mx = -INFINITY;
+        for (int k = 0; k < kPer; ++k) {
+            const int e = lane + k * 32;
+            p[k] = e < n_expert ? lg[e] * in_scale : -INFINITY;
+            mx = sycl::fmax(mx, p[k]);
+        }
+        if (gate == 0) {   // softmax
+            for (int o = 16; o > 0; o >>= 1) mx = sycl::fmax(mx, sycl::permute_group_by_xor(sg, mx, o));
+            float sum = 0.0f;
+            for (int k = 0; k < kPer; ++k) {
+                p[k] = lane + k * 32 < n_expert ? sycl::exp(p[k] - mx) : 0.0f;
+                sum += p[k];
+            }
+            for (int o = 16; o > 0; o >>= 1) sum += sycl::permute_group_by_xor(sg, sum, o);
+            const float inv = 1.0f / sum;
+            for (int k = 0; k < kPer; ++k) p[k] *= inv;
+        } else if (gate == 3) {   // sigmoid_logit_add: the weights are the sigmoid, the pick is on the scores + bias
+            for (int k = 0; k < kPer; ++k) {
+                const int e = lane + k * 32;
+                pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+                p[k] = e < n_expert ? 1.0f / (1.0f + sycl::exp(-p[k])) : -INFINITY;
+            }
+        } else {
+            for (int k = 0; k < kPer; ++k) {
+                const float x = p[k];
+                p[k] = gate == 1 ? 1.0f / (1.0f + sycl::exp(-x))
+                                 : sycl::sqrt(x > 20.0f ? x : sycl::log(1.0f + sycl::exp(x)));
+            }
+        }
+        if (gate != 3) {
+            for (int k = 0; k < kPer; ++k) {
+                const int e = lane + k * 32;
+                pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+            }
+        }
+        float sum = 0.0f, mine = 0.0f;
+        int my_id = 0;
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
+            for (int k = 0; k < kPer; ++k)
+                if (pick[k] > best) {
+                    best = pick[k];
+                    at = lane + k * 32;
+                }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float b = sycl::permute_group_by_xor(sg, best, o);
+                const int a = sycl::permute_group_by_xor(sg, at, o);
+                if (b > best || (b == best && a < at)) {
+                    best = b;
+                    at = a;
+                }
+            }
+            float pw = 0.0f;
+            for (int k = 0; k < kPer; ++k)
+                if (lane + k * 32 == at) {
+                    pw = p[k];
+                    pick[k] = -INFINITY;
+                }
+            pw = sycl::select_from_group(sg, pw, (uint32_t) (at % 32));
+            sum += pw;
+            if (lane == j) {
+                mine = pw;
+                my_id = at;
+            }
+        }
+        if (lane < n_used) {
+            float v = mine;
+            if (norm) v /= sycl::fmax(sum, 6.103515625e-5f);   // ggml's floor under the gate sum
+            if (escale) v *= escale[my_id];
+            if (w_scale != 0.0f) v *= w_scale;
+            ids[(size_t) row * n_used + lane] = my_id;
+            w[(size_t) row * n_used + lane] = v;
+        }
+    });
+}
+
 }  // namespace strata::poly

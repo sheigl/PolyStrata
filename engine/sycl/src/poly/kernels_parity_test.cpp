@@ -214,6 +214,76 @@ int main() {
         check(worst < 1e-4, "axpy (set and add)", worst);
     }
 
+
+    // ---- route_rows: the top n_used experts, softmax weights, and the same tie-break as kernels.cu (smaller id)
+    {
+        const int n_expert = 128, n_used = 8, rows = 4;
+        const float in_scale = 0.7f, w_scale = 0.5f;
+        std::vector<float> logits((size_t) rows * n_expert), bias(n_expert), escale(n_expert);
+        for (auto& v : logits) v = ndist(rng);
+        for (auto& v : bias) v = ndist(rng) * 0.1f;
+        for (auto& v : escale) v = 1.0f + std::fabs(ndist(rng)) * 0.05f;
+        std::vector<int32_t> ids((size_t) rows * n_used, -1);
+        std::vector<float> w((size_t) rows * n_used, -1);
+
+        Dev<float> dl(logits.size()), db(bias.size()), de(escale.size());
+        Dev<int32_t> did(ids.size());
+        Dev<float> dw(w.size());
+        dl.in(logits);
+        db.in(bias);
+        de.in(escale);
+        did.in(ids);
+        dw.in(w);
+        route_rows(dl.get(), n_expert, n_used, rows, 0, in_scale, db.get(), de.get(), true, w_scale, did.get(),
+                   dw.get(), nullptr);
+        did.out(ids);
+        dw.out(w);
+
+        // the host's version of the same rule: softmax, then pick on the weights + bias, ties to the smaller id
+        double worst_w = 0;
+        bool ids_ok = true;
+        for (int r = 0; r < rows; ++r) {
+            const float* lg = logits.data() + (size_t) r * n_expert;
+            std::vector<float> p(n_expert), pick(n_expert);
+            float mx = -INFINITY;
+            for (int e = 0; e < n_expert; ++e) mx = std::max(mx, lg[e] * in_scale);
+            double sum_all = 0;
+            for (int e = 0; e < n_expert; ++e) {
+                p[e] = std::exp(lg[e] * in_scale - mx);
+                sum_all += p[e];
+            }
+            for (int e = 0; e < n_expert; ++e) {
+                p[e] = (float) (p[e] / sum_all);
+                pick[e] = p[e] + bias[e];
+            }
+            // all the picks first, then one sum over them: the kernel accumulates `sum` across the loop and divides
+            // every weight by the whole of it
+            std::vector<int> sel;
+            double sel_sum = 0;
+            for (int j = 0; j < n_used; ++j) {
+                float best = -INFINITY;
+                int at = n_expert;
+                for (int e = 0; e < n_expert; ++e)
+                    if (pick[e] > best) {
+                        best = pick[e];
+                        at = e;
+                    }
+                pick[at] = -INFINITY;
+                sel.push_back(at);
+                sel_sum += p[at];
+                if (ids[(size_t) r * n_used + j] != at) ids_ok = false;
+            }
+            for (int j = 0; j < n_used; ++j) {
+                const int at = sel[(size_t) j];
+                const double ref = (double) p[at] / std::max(sel_sum, 6.103515625e-5) * escale[at] * w_scale;
+                worst_w = std::max(worst_w, std::fabs(ref - w[(size_t) r * n_used + j]) / (std::fabs(ref) + 1e-6));
+            }
+        }
+        check(ids_ok, "route_rows ids (gate 0, softmax)");
+        // the running sum makes each weight's reference move with j; the first j is exact, the last divides the most
+        check(worst_w < 2e-5, "route_rows weights (gate 0, softmax)", worst_w);
+    }
+
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
