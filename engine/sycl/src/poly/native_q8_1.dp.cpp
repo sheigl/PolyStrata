@@ -38,6 +38,7 @@ inline sycl::queue& q_of(void* stream) { return gpu::queue_for(stream); }
 
 }  // namespace
 
+#ifndef STRATA_POLY_SYCL_MMVQ   // the strata kernel library provides both when it is linked (see CMakeLists)
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
     if (n_in <= 0 || n_in % kQ8K != 0) throw std::invalid_argument("native_q8_1_bytes: n_in must be a multiple of 32");
     if (ncols < 1) throw std::invalid_argument("native_q8_1_bytes: 1 or more columns");
@@ -70,6 +71,8 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
         if (lane == 0) put_ds(blk, d, sum);
     });
 }
+
+#endif
 
 void native_quantize_q8_1_many(const float* const* x, void* const* x_q8_1, int count, int n_in, void* stream) {
     if (count < 1 || count > 3) throw std::invalid_argument("native_quantize_q8_1_many requires 1 to 3 vectors");

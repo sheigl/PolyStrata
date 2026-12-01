@@ -730,7 +730,7 @@ set(_poly_sycl_includes
   ${CMAKE_CURRENT_SOURCE_DIR}/src)   # poly/stream.hpp
 
 # the kernel layer and the device runtime, as a library so the parity test runs the same code the engine does
-add_library(strata_poly_sycl_kernels STATIC
+set(_poly_kernel_sources
   ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/gpu_runtime.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attend.dp.cpp
@@ -740,10 +740,23 @@ add_library(strata_poly_sycl_kernels STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_stubs.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_kernels.dp.cpp)
+
+add_library(strata_poly_sycl_kernels STATIC ${_poly_kernel_sources})
 target_include_directories(strata_poly_sycl_kernels PUBLIC ${_poly_sycl_includes})
 
+# STRATA_POLY_SYCL_MMVQ: link the strata kernel library's MMVQ / q8_1 kernels, which is what lets the engine keep
+# routed experts in VRAM (fill_expert_cache() skips every layer whose types native_mmvq_supported() refuses).  Off by
+# default: it changes the model path, and the first attempt at it crashed and took a card with it.  The target it
+# builds is a second binary, strata-poly-sycl-mmvq, so the verified one is never touched.
+option(STRATA_POLY_SYCL_MMVQ "link the MMVQ/q8_1 kernels into a second strata-poly binary (experimental)" OFF)
+if(STRATA_POLY_SYCL_MMVQ)
+  add_library(strata_poly_sycl_kernels_mmvq STATIC ${_poly_kernel_sources})
+  target_compile_definitions(strata_poly_sycl_kernels_mmvq PUBLIC STRATA_POLY_SYCL_MMVQ=1)
+  target_include_directories(strata_poly_sycl_kernels_mmvq PUBLIC ${_poly_sycl_includes})
+endif()
+
 # the shared host is the same list metal/CMakeLists.txt's strata-poly target compiles
-add_executable(strata-poly-sycl
+set(_poly_host_sources
   ${STRATA_ROOT}/src/poly/main.cpp ${STRATA_ROOT}/src/poly/engine.cpp ${STRATA_ROOT}/src/poly/qwen35.cpp
   ${STRATA_ROOT}/src/poly/gemma4.cpp ${STRATA_ROOT}/src/poly/lfm2moe.cpp ${STRATA_ROOT}/src/poly/glm5next.cpp
   ${STRATA_ROOT}/src/poly/deepseek4.cpp ${STRATA_ROOT}/src/poly/flint.cpp ${STRATA_ROOT}/src/poly/kolibri1.cpp
@@ -753,9 +766,17 @@ add_executable(strata-poly-sycl
   ${STRATA_ROOT}/src/platform/memory.cpp
   ${STRATA_ROOT}/src/core/conversation_memory.cpp ${STRATA_ROOT}/src/core/conversation_file.cpp
   ${STRATA_ROOT}/src/spec/draft_policy.cpp ${STRATA_ROOT}/src/spec/suffix_drafter.cpp)
+add_executable(strata-poly-sycl ${_poly_host_sources})
 target_include_directories(strata-poly-sycl PRIVATE ${_poly_sycl_includes})
 target_link_libraries(strata-poly-sycl PRIVATE strata_poly_sycl_kernels Threads::Threads strata_quant
   strata_kernels_cpu strata_core strata_spec)
+
+if(STRATA_POLY_SYCL_MMVQ)
+  add_executable(strata-poly-sycl-mmvq ${_poly_host_sources})
+  target_include_directories(strata-poly-sycl-mmvq PRIVATE ${_poly_sycl_includes})
+  target_link_libraries(strata-poly-sycl-mmvq PRIVATE strata_poly_sycl_kernels_mmvq Threads::Threads strata_quant
+    strata_kernels strata_kernels_cpu strata_core strata_spec)
+endif()
 
 # the kernels against the host's own arithmetic (kernels_parity_test.cpp); skipped (77) on a machine with no card
 add_executable(poly_kernels_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels_parity_test.cpp)
