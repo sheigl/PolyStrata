@@ -283,6 +283,8 @@ struct PushAttnBlocked {
     uint32_t window;
     uint32_t ring;
     uint32_t block_tokens;
+    uint32_t whole;       // SWA image rows see every key up to whole_end
+    uint32_t whole_end;
 };
 struct PushRoute {
     uint32_t n_expert;
@@ -344,7 +346,7 @@ static_assert(sizeof(PushRopeBatch) == 60, "thirteen uint32 scalars and two floa
 static_assert(sizeof(PushAttn) == 32, "eight uint32 scalars");
 static_assert(sizeof(PushAttnBatch) == 40, "ten uint32 scalars");
 static_assert(sizeof(PushRouteRows) == 24, "four uint32 scalars and two floats");
-static_assert(sizeof(PushAttnBlocked) == 36, "nine uint32 scalars");
+static_assert(sizeof(PushAttnBlocked) == 44, "eleven uint32 scalars");
 static_assert(sizeof(PushGatherRows) == 20, "five uint32 scalars");
 static_assert(sizeof(PushScatterRows) == 16, "four uint32 scalars");
 static_assert(sizeof(PushGegluRows) == 8, "n and base");
@@ -573,7 +575,12 @@ struct Gemma4Model::Impl {
     void forward_batch(const int32_t* tokens, uint32_t pos0, uint32_t n);
     Gemma4DraftTarget draft_target();
     void graph_serial(int32_t token, uint32_t pos);
-    void graph_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, bool verify = false);
+    void graph_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, bool verify = false,
+                     const float* raw_embeddings = nullptr, bool whole = false,
+                     std::vector<float>* hidden_out = nullptr,
+                     std::vector<float>* layer0_out = nullptr);
+    void forward_embeddings(const float* rows, uint32_t pos0, uint32_t n, bool whole,
+                            std::vector<float>* hidden_out, std::vector<float>* layer0_out);
     void verify_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, std::vector<int32_t>& argmax,
                       std::vector<float>& logits, std::vector<float>& hidden);
     void mv(const Mat& m, const Buffer& x, Buffer& y, uint32_t rows, uint32_t row0 = 0, uint32_t x_base = 0,
@@ -598,7 +605,7 @@ struct Gemma4Model::Impl {
     void layer_attention_batch_tokens(Layer& L, uint32_t pos0, uint32_t n);
     void layer_attention_batch_back(Layer& L, uint32_t n);
     // W1 Milestone 3: all of the chunk's K/V rows, then one blocked attention over the whole chunk.
-    void layer_attention_batch_blocked(Layer& L, uint32_t pos0, uint32_t n);
+    void layer_attention_batch_blocked(Layer& L, uint32_t pos0, uint32_t n, bool whole = false);
     // One token's qk_rope_batch (its Q row and its K/V cache row), shared by the per-token and the blocked path.
     void rope_batch_token(Layer& L, uint32_t pos, uint32_t t);
     void layer_ffn_head(Layer& L);
@@ -956,7 +963,7 @@ void Gemma4Model::Impl::layer_attention_batch_tokens(Layer& L, uint32_t pos0, ui
 // token, in one submission), then one dispatch runs the blocked kernel over the chunk: one workgroup a (query head,
 // token block of kAttnBlockTokens), key blocks of 32, the online softmax and the per-token mask of attn_batch.comp.
 // Causality is the mask, not the order of the writes: the chunk's rows are all in the cache before any query reads one.
-void Gemma4Model::Impl::layer_attention_batch_blocked(Layer& L, uint32_t pos0, uint32_t n) {
+void Gemma4Model::Impl::layer_attention_batch_blocked(Layer& L, uint32_t pos0, uint32_t n, bool whole) {
     const auto started = std::chrono::steady_clock::now();
     dev->sequence_begin();
     for (uint32_t t = 0; t < n; ++t) {
@@ -972,6 +979,8 @@ void Gemma4Model::Impl::layer_attention_batch_blocked(Layer& L, uint32_t pos0, u
     attn.window = L.swa ? window : 0u;
     attn.ring = L.swa ? ring_ : 0u;
     attn.block_tokens = kAttnBlockTokens;
+    attn.whole = (whole && L.swa) ? 1u : 0u;
+    attn.whole_end = pos0 + n - 1u;
     const Kernel& kernel = L.dim <= 256 ? kn_attn_block_256 : kn_attn_block_512;
     const uint32_t blocks = (n + kAttnBlockTokens - 1) / kAttnBlockTokens;
     dev->sequence_dispatch(kernel, {&qb, &L.keys, &L.vals, &attb}, &attn, sizeof(attn), L.n_head, blocks);
@@ -2281,8 +2290,10 @@ void Gemma4Model::Impl::graph_serial(int32_t token, uint32_t pos) {
 // write, the attention, the routed experts, the expert cache's picks — still runs once a token, exactly as the serial
 // graph runs it.  The layer's tail (the MoE output's norm, the dense/MoE sum, the post-FFN norm, the residual and the
 // layer's scale) is batched again, because after the MoE outputs are gathered per token it is per-row arithmetic.
-void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, bool verify) {
-    if (tokens == nullptr || n == 0) throw std::runtime_error("gemma4: forward_batch was given no tokens");
+void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, bool verify,
+                                    const float* raw_embeddings, bool whole, std::vector<float>* hidden_out,
+                                    std::vector<float>* layer0_out) {
+    if ((tokens == nullptr && raw_embeddings == nullptr) || n == 0) throw std::runtime_error("gemma4: forward_batch was given no tokens");
     if (n > rows_) {
         throw std::runtime_error("gemma4: a call of " + std::to_string(n) + " tokens is above this model's batch " +
                                  std::to_string(rows_) + " (kBatchRowsMax is " + std::to_string(kBatchRowsMax) + ")");
@@ -2292,19 +2303,28 @@ void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32
                                  std::to_string(static_cast<uint64_t>(pos0) + n - 1) + " reach past --ctx " +
                                  std::to_string(ctx) + "; a full layer's cache holds exactly --ctx rows");
     }
-    for (uint32_t t = 0; t < n; ++t) {
-        if (tokens[t] < 0 || static_cast<uint32_t>(tokens[t]) >= vocab) {
-            throw std::runtime_error("gemma4: token " + std::to_string(tokens[t]) + " is outside the vocabulary");
+    if (raw_embeddings == nullptr) {
+        for (uint32_t t = 0; t < n; ++t) {
+            if (tokens[t] < 0 || static_cast<uint32_t>(tokens[t]) >= vocab) {
+                throw std::runtime_error("gemma4: token " + std::to_string(tokens[t]) + " is outside the vocabulary");
+            }
         }
     }
 
     const bool timing = timing_;
     const auto none = std::chrono::steady_clock::time_point{};
+    if (raw_embeddings != nullptr) {
+        rb.upload(raw_embeddings, static_cast<VkDeviceSize>(n) * n_embd * sizeof(float));
+        if (layer0_out != nullptr) {
+            layer0_out->resize(static_cast<size_t>(n) * n_embd);
+            rb.download(layer0_out->data(), layer0_out->size() * sizeof(float));
+        }
+    }
     for (uint32_t il = 0; il < n_layers; ++il) {
         Layer& L = stack[il];
         const auto t_front = timing ? std::chrono::steady_clock::now() : none;
         dev->sequence_begin();
-        if (il == 0) {
+        if (il == 0 && raw_embeddings == nullptr) {
             for (uint32_t t = 0; t < n; ++t) {
                 const PushEmbedRows push{static_cast<uint32_t>(tokens[t]), n_embd, t * n_embd,
                                          std::sqrt(static_cast<float>(n_embd))};
@@ -2317,8 +2337,8 @@ void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32
         if (timing) stats.phases.front += elapsed_since(t_front);
         // W1 Milestone 3: the threshold's rows and up run the blocked attention over the whole chunk; below it (decode,
         // and a final partial chunk) the per-token path stays.
-        if (n >= kBatchThreshold) {
-            layer_attention_batch_blocked(L, pos0, n);
+        if (whole || n >= kBatchThreshold) {
+            layer_attention_batch_blocked(L, pos0, n, whole);
         } else {
             layer_attention_batch_tokens(L, pos0, n);
         }
@@ -2414,7 +2434,28 @@ void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32
     stats.sequences += 1;
     if (timing) stats.phases.head += elapsed_since(t_head);
 
-    if (logits_out != nullptr && !verify) dump_logits(pos0 + n - 1, tokens[n - 1]);
+    if (hidden_out != nullptr) {
+        hidden_out->resize(static_cast<size_t>(n) * n_embd);
+        hiddenb.download(hidden_out->data(), hidden_out->size() * sizeof(float));
+    }
+    if (logits_out != nullptr && !verify && tokens != nullptr) dump_logits(pos0 + n - 1, tokens[n - 1]);
+}
+
+void Gemma4Model::Impl::forward_embeddings(const float* rows, uint32_t pos0, uint32_t n, bool whole,
+                                           std::vector<float>* hidden_out,
+                                           std::vector<float>* layer0_out) {
+    if (rows == nullptr || n == 0) throw std::runtime_error("gemma4: forward_embeddings was given no rows");
+    if (!batching()) {
+        throw std::runtime_error("gemma4: forward_embeddings needs --prompt-batch (the batch graph)");
+    }
+    if (n > rows_) {
+        throw std::runtime_error("gemma4: a raw-embedding call of " + std::to_string(n) +
+                                 " rows is above this model's batch " + std::to_string(rows_));
+    }
+    if (pos0 >= ctx || static_cast<uint64_t>(pos0) + n > ctx) {
+        throw std::runtime_error("gemma4: the raw rows' positions reach past --ctx " + std::to_string(ctx));
+    }
+    graph_batch(nullptr, pos0, n, false, rows, whole, hidden_out, layer0_out);
 }
 
 // forward: the serial graph when --prompt-batch is off (the default, unchanged), and one token through the batch graph
@@ -2435,11 +2476,6 @@ void Gemma4Model::Impl::forward_batch(const int32_t* tokens, uint32_t pos0, uint
         throw std::runtime_error("gemma4: the batch's positions " + std::to_string(pos0) + ".." +
                                  std::to_string(static_cast<uint64_t>(pos0) + n - 1) + " reach past --ctx " +
                                  std::to_string(ctx) + "; a full layer's cache holds exactly --ctx rows");
-    }
-    for (uint32_t t = 0; t < n; ++t) {
-        if (tokens[t] < 0 || static_cast<uint32_t>(tokens[t]) >= vocab) {
-            throw std::runtime_error("gemma4: token " + std::to_string(tokens[t]) + " is outside the vocabulary");
-        }
     }
     if (!batching()) {
         for (uint32_t t = 0; t < n; ++t) graph_serial(tokens[t], pos0 + t);
@@ -2515,6 +2551,12 @@ void Gemma4Model::forward(int32_t token, uint32_t pos) { impl_->forward(token, p
 
 void Gemma4Model::forward_batch(const int32_t* tokens, uint32_t pos0, uint32_t n) {
     impl_->forward_batch(tokens, pos0, n);
+}
+
+void Gemma4Model::forward_embeddings(const float* rows, uint32_t pos0, uint32_t n, bool whole,
+                                     std::vector<float>* hidden_out,
+                                     std::vector<float>* layer0_out) {
+    impl_->forward_embeddings(rows, pos0, n, whole, hidden_out, layer0_out);
 }
 
 void Gemma4Model::verify_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, std::vector<int32_t>& argmax,

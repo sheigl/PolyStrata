@@ -23,8 +23,8 @@
 //
 // The mask is the reference's attn_rows() rule, per token, inside a block whose span is the block's union:
 //
-//     lo(p) = window > 0 && p >= window ? p - window + 1 : 0        hi(p) = p   (whole = false: W8's image
-//     allowed keys of p = [lo(p), hi(p)]                                         exception is not here)
+//     lo(p) = window > 0 && p >= window ? p - window + 1 : 0        hi(p) = p   (whole = false; W8's
+//     allowed keys of p = [lo(p), hi(p)]                                         image rows pass whole=1)
 //
 // so the block's first token does not read the block's later rows and a sliding-window token does not read below its
 // window, even though every one of the chunk's K/V rows was written before this dispatch ran.  A block ends where the
@@ -61,6 +61,8 @@ layout(push_constant) uniform PC {
     uint window;       // 0: a full layer
     uint ring;         // 0: a full layer's cache, rows by position
     uint block_tokens; // T: tokens a workgroup covers, one warp each in the value phase
+    uint whole;        // 1: SWA image rows see every key up to whole_end (full layers pass 0)
+    uint whole_end;    // the last image row's position when whole
 } pc;
 
 const uint T = 8u;
@@ -97,7 +99,7 @@ void main() {
 
     // The union of the block's key rows: the first token's window's start to the block's last token.
     const uint p_first = pc.pos0 + first;
-    const uint p_hi = p_first + live_tokens - 1u;
+    const uint p_hi = pc.whole != 0u ? pc.whole_end : p_first + live_tokens - 1u;
     const uint lo_union = pc.window > 0u && p_first >= pc.window ? p_first - pc.window + 1u : 0u;
 
     float o[OMAX];
@@ -142,10 +144,11 @@ void main() {
             const uint t = tid;
             const uint p = pc.pos0 + first + t;
             const uint lo = pc.window > 0u && p >= pc.window ? p - pc.window + 1u : 0u;
+            const uint hi = pc.whole != 0u ? pc.whole_end : p;
             float mx = -uintBitsToFloat(0x7F800000u);
             for (uint j = 0u; j < m; ++j) {
                 const uint key = k0 + j;
-                if (key >= lo && key <= p) {
+                if (key >= lo && key <= hi) {
                     mx = max(mx, scores[t][j]);
                 }
             }
@@ -155,7 +158,7 @@ void main() {
             float s = 0.0f;
             for (uint j = 0u; j < m; ++j) {
                 const uint key = k0 + j;
-                const float e = (key >= lo && key <= p) ? exp(scores[t][j] - now) : 0.0f;
+                const float e = (key >= lo && key <= hi) ? exp(scores[t][j] - now) : 0.0f;
                 scores[t][j] = e;
                 s += e;
             }

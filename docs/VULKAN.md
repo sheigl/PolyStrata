@@ -1286,6 +1286,36 @@ milestone allocates nothing in the text path; `Gemma4Model` and the four goldens
 RUN; no encoder accuracy is claimed. The graph is correctness-first: one attention workgroup per eight queries, no
 query/key GEMM pipeline, and the measured times above are the accepted first-pass numbers.
 
+### Vision (W8, milestone 3a): raw embedding rows and the image mask
+
+This is the raw-embedding/mask half of the text-side integration; the markers, CLI image expansion and the encoder
+reservation are the next split story. The text-only path and all defaults are unchanged.
+
+**Raw rows.** `Gemma4Model::forward_embeddings(rows, pos0, n, whole, hidden_out, layer0_out)` uses the batch graph and
+uploads the n 2816-wide rows **verbatim** into the residual buffer before layer 0; it does not call `kn_embed_rows` and
+does not apply `sqrt(n_embd)`. `hidden_out` (optional) receives all n normalized hidden rows; `layer0_out` (optional,
+test/diagnostic) receives the residual immediately after the upload. The logits are the last row's. The API requires
+`--prompt-batch` and `n <= batch_rows()` (currently at most 256 rows; larger images need the chunked-image work in the
+next story).
+
+**The mask.** `attn_batch.comp` and `attn_batch_fp16.comp` gained `whole` and `whole_end`: for an SWA layer with
+`whole=1`, an image row's allowed keys are `[lo(p), whole_end]`; full layers always pass `whole=0` and keep
+`hi=p`. The image call forces the blocked attention even below the 32-row threshold, and that path writes every K/V
+row before any attention reads it, so SWA image rows can see later image rows. The ring is `window + batch capacity`
+(the existing W1 ring); text after the image uses the normal causal path. `gemma4_image_mask_test` checks the rule
+directly: changing a later image V row changes an earlier image row's SWA output, does **not** change its full-layer
+output, and does change a text row after the image. With `STRATA_VK_MODEL` it also runs four raw 2816-wide rows
+through `forward_embeddings` (`whole=true`) and gets 4 × 2816 finite hidden values.
+
+`ctest` with the text model and mmproj is 24/24 (22 passed, 2 skipped without `STRATA_VK_DRAFT`; image mask 6.36 s,
+encoder 16.49 s, kernel 2.44 s, batch 237.47 s, text golden 113.81 s, serve 62.02 s; 445.52 s), and the four text
+goldens are 4/4 MATCH.
+
+**Not in this half.** The `<|image>`/`<|image|>`/`<image|>` marker expansion and tokenizer-id check, the CLI/tool image
+request, the encoder's `reserved_vram_bytes` deduction and its banner, and the one-picture/two-picture/follow-up runs
+are the next story. The raw path is limited to `n <= 256` (the batch capacity); the 441-row `big1024` picture needs
+the chunked-image work. SVE accuracy remains **NOT RUN**.
+
 ### W9 step 1: the resident `--serve` protocol
 
 W9's prerequisite is the resident protocol the server already speaks to an engine started as `[exe, "--serve", ...]`

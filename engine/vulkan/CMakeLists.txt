@@ -178,6 +178,15 @@ if(STRATA_VULKAN_BUILD_TESTS)
   add_test(NAME strata_vulkan_gemma4_vision_encoder_test COMMAND strata_vulkan_gemma4_vision_encoder_test)
   set_tests_properties(strata_vulkan_gemma4_vision_encoder_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
+  # W8 milestone 3, raw-embedding/mask half: SWA image rows bidirectional vs full layers causal, and with
+  # STRATA_VK_MODEL four raw 2816-wide rows through Gemma4Model::forward_embeddings.  The marker/CLI/memory half is the
+  # next split story.
+  add_executable(strata_vulkan_gemma4_image_mask_test tests/gemma4_image_mask_test.cpp ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_image_mask_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_image_mask_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_gemma4_image_mask_test COMMAND strata_vulkan_gemma4_image_mask_test)
+  set_tests_properties(strata_vulkan_gemma4_image_mask_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
   # W4a: the Q4_0 matvec (matvec_q4_0.comp) against a host dequantizer written from the format's formula, over a
   # synthetic sweep and the real draft tensors, and the gemma4-assistant draft loader (src/gemma4_draft.cpp) against
   # the real 49-tensor file and its refusals.  Needs STRATA_VK_DRAFT and a device; without either it skips with 77.

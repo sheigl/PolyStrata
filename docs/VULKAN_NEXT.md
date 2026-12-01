@@ -1321,6 +1321,21 @@ the text goldens are 4/4 MATCH. Memory: the 1.1127 GiB weights and 100-425 MiB w
 the text expert-cache budget in the text-integration milestone. No text-side image mask/integration and no W7 work
 yet. Details: VULKAN.md, "Vision (W8, milestone 2b)".
 
+**Status (2026-12-01): milestone 3a (raw embedding rows + image mask) implemented; markers/CLI/memory are the next
+split story.** `Gemma4Model::forward_embeddings(rows, pos0, n, whole, hidden_out)` uploads verbatim 2816-wide rows into
+the batch residual before layer 0 (no `kn_embed_rows`, no `sqrt(n_embd)`) and can return all normalized hidden rows.
+`attn_batch.comp`/`attn_batch_fp16.comp` take `whole` and `whole_end`: SWA image rows see `[lo(p), whole_end]`, full
+layers stay `[lo(p), p]`; the image call forces the write-all blocked path, and the ring is the existing
+`window + batch capacity`. `gemma4_image_mask_test` shows a changed later image V row changes an earlier image row's SWA
+output, not its full-layer output, and changes a text row after the image; with `STRATA_VK_MODEL` four raw rows run
+through the API and `layer0_out` is **bit-equal** to the uploaded rows (`memcmp`), with row 0 = 1.0 rather than
+sqrt(2816) = 53.0659981 (4 × 2816 finite hidden). `ctest` is 24/24 (22 passed, 2 skipped; 445.52 s), text goldens 4/4
+MATCH.
+Limits of this half: no `<|image>`/`<|image|>`/`<image|>` expansion or tokenizer-id check, no CLI image request, no
+`reserved_vram_bytes` encoder deduction/banner, no one/two-picture or follow-up runs; raw rows are limited to the
+256-row batch capacity (441-row big1024 needs chunking); SVE accuracy remains NOT RUN. Details: VULKAN.md,
+"Vision (W8, milestone 3a)".
+
 
 ## W9 — Setup, the server and the Terminal
 

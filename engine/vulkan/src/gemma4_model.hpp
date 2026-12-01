@@ -276,6 +276,15 @@ public:
     void verify_batch(const int32_t* tokens, uint32_t pos0, uint32_t n, std::vector<int32_t>& argmax,
                       std::vector<float>& logits, std::vector<float>& hidden);
 
+    // W8: raw 2816-wide rows (the vision encoder's output), copied verbatim into the residual stream at pos0..pos0+n-1.
+    // No token table and no sqrt(n_embd) scale.  With whole=true the SWA layers see every key through pos0+n-1 (image
+    // rows are bidirectional there); full layers stay causal.  It uses the batch graph, so --prompt-batch must be on and
+    // n <= batch_rows().  Logits are the last row's; hidden_out (optional) receives all n normalized hidden rows;
+    // layer0_out (optional, test/diagnostic) receives the residual immediately after the verbatim upload, before layer 0.
+    void forward_embeddings(const float* rows, uint32_t pos0, uint32_t n, bool whole,
+                            std::vector<float>* hidden_out = nullptr,
+                            std::vector<float>* layer0_out = nullptr);
+
     // W1's capacity: 0 when the batched path is off.  A caller batches in chunks no larger than this.
     uint32_t batch_rows() const;
 

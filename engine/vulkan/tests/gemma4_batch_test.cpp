@@ -1074,7 +1074,7 @@ bool test_attn_blocked(Device& device) {
         uint32_t n_kv, dim, pos, window, k_base, v_base, per, ring, q_base, out_base;
     };
     struct BlkPush {
-        uint32_t n_kv, dim, n_head, per, pos0, n_tokens, window, ring, block_tokens;
+        uint32_t n_kv, dim, n_head, per, pos0, n_tokens, window, ring, block_tokens, whole = 0, whole_end = 0;
     };
     struct Case {
         uint32_t pos0, n;
@@ -1506,7 +1506,7 @@ bool test_kv_fp16(Device& device) {
         uint32_t n_kv, dim, pos, window, k_base, v_base, per, ring, q_base, out_base;
     };
     struct BlkPush {
-        uint32_t n_kv, dim, n_head, per, pos0, n_tokens, window, ring, block_tokens;
+        uint32_t n_kv, dim, n_head, per, pos0, n_tokens, window, ring, block_tokens, whole = 0, whole_end = 0;
     };
     const uint32_t block_tokens = 8;
     double worst_rel = 0.0;
