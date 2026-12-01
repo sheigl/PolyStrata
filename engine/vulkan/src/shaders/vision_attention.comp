@@ -1,0 +1,98 @@
+// vision_attention.comp - full bidirectional attention for one query head of one patch, without an N x N matrix.
+//
+// One workgroup per (patch, head).  Q is loaded to shared, every key's score is written to a shared array of CAP
+// entries (the encoder's row cap bounds it), then a block max/sum makes the softmax and the 72 output values are
+// accumulated over the keys.  The score scale is 1.0, as Gemma 4's vision graph has it, and the row set is every
+// patch: the encoder is bidirectional, unlike the text model's causal attention.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint CAP = 64u;
+layout(constant_id = 1) const uint HD = 72u;
+
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { float k[]; };
+layout(binding = 2) readonly buffer V { float v[]; };
+layout(binding = 3) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n_patches;
+    uint n_head;
+    uint n_embd;
+} pc;
+
+shared float qs[HD];
+shared float scores[CAP];
+shared float part[256];
+
+float block_max(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] = max(part[gl_LocalInvocationID.x], part[gl_LocalInvocationID.x + stride]);
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+float block_sum(float v) {
+    barrier();
+    part[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationID.x < stride) {
+            part[gl_LocalInvocationID.x] += part[gl_LocalInvocationID.x + stride];
+        }
+        barrier();
+    }
+    return part[0];
+}
+
+void main() {
+    const uint token = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint n = pc.n_patches;
+    const uint D = pc.n_embd;
+    const uint lid = gl_LocalInvocationID.x;
+    if (token >= n || head >= pc.n_head || n > CAP) {
+        return;
+    }
+
+    const uint qbase = token * D + head * HD;
+    const uint kbase = head * HD;
+    for (uint d = lid; d < HD; d += 256u) {
+        qs[d] = q[qbase + d];
+    }
+    barrier();
+
+    float local_max = -uintBitsToFloat(0x7F800000u);
+    for (uint j = lid; j < n; j += 256u) {
+        float dot = 0.0;
+        for (uint d = 0u; d < HD; ++d) {
+            dot += qs[d] * k[j * D + kbase + d];
+        }
+        scores[j] = dot;
+        local_max = max(local_max, dot);
+    }
+    const float mx = block_max(local_max);
+
+    float local_sum = 0.0;
+    for (uint j = lid; j < n; j += 256u) {
+        const float e = exp(scores[j] - mx);
+        scores[j] = e;
+        local_sum += e;
+    }
+    const float inv = 1.0 / block_sum(local_sum);
+
+    for (uint d = lid; d < HD; d += 256u) {
+        float sum = 0.0;
+        for (uint j = 0u; j < n; ++j) {
+            sum += scores[j] * v[j * D + kbase + d];
+        }
+        result[qbase + d] = sum * inv;
+    }
+}

@@ -33,7 +33,8 @@ set(STRATA_VK_SHADERS rms_norm q_rope matvec_f32 matvec_bf16 matvec_q8_0 matvec_
     geglu_mul router_softmax_topk embed_q6k qk_rope attn_gemma4 scale
     gemm_f32 gemm_q8_0 gemm_q5_0 gemm_q4_k gemm_q6_k embed_q6k_rows qk_rope_batch attn_gemma4_batch
     router_softmax_topk_rows gather_rows scatter_rows geglu_mul_rows moe_sum_rows attn_batch
-    qk_rope_fp16 qk_rope_batch_fp16 attn_gemma4_fp16 attn_gemma4_batch_fp16 attn_batch_fp16)
+    qk_rope_fp16 qk_rope_batch_fp16 attn_gemma4_fp16 attn_gemma4_batch_fp16 attn_batch_fp16
+    gemm_bf16 vision_position vision_rope vision_attention vision_pool)
 set(STRATA_VK_SHADER_FILES "")
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 foreach(shader ${STRATA_VK_SHADERS})
@@ -156,6 +157,16 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_gemma4_vision_loader_test PRIVATE strata_vulkan_gemma4)
   add_test(NAME strata_vulkan_gemma4_vision_loader_test COMMAND strata_vulkan_gemma4_vision_loader_test)
   set_tests_properties(strata_vulkan_gemma4_vision_loader_test PROPERTIES TIMEOUT 300)
+
+  # W8 milestone 2's kernel building blocks: BF16 GEMM, patch im2col+F32 GEMM, X/Y positions, per-head RMS, 2-D NEOX
+  # RoPE, full bidirectional attention, tanh-GELU, pool/standardisation/final RMS and the BF16 projection, each against
+  # an independent double reference.  Synthetic shapes; skips 77 without STRATA_VK_MMPROJ or a compute device.
+  add_executable(strata_vulkan_gemma4_vision_kernels_test tests/gemma4_vision_kernels_test.cpp
+      ${STRATA_VK_SHADER_FILES})
+  target_include_directories(strata_vulkan_gemma4_vision_kernels_test PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+  target_link_libraries(strata_vulkan_gemma4_vision_kernels_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_gemma4_vision_kernels_test COMMAND strata_vulkan_gemma4_vision_kernels_test)
+  set_tests_properties(strata_vulkan_gemma4_vision_kernels_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   # W4a: the Q4_0 matvec (matvec_q4_0.comp) against a host dequantizer written from the format's formula, over a
   # synthetic sweep and the real draft tensors, and the gemma4-assistant draft loader (src/gemma4_draft.cpp) against

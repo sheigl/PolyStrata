@@ -1291,6 +1291,20 @@ buffers must be allocated before the text model's expert-cache budget is compute
 change. No encoder block, attention kernel, patch/pool/projection kernel, text-side mask or SVE accuracy claim is in
 this milestone. Details: VULKAN.md, "Vision (W8, milestone 1)".
 
+**Status (2026-12-01): milestone 2's kernel building blocks are implemented; the 27-block graph and SVE are not.**
+This milestone is split at the kernel-blocks / whole-encoder boundary. `gemm_bf16.comp` (eight-token grouped BF16 GEMM,
+checked at k=16 and k=4304), `vision_position.comp` (X then Y), `vision_rope.comp` (2-D NEOX theta 100, column then
+row, pairs 18 apart), `vision_attention.comp` (full bidirectional, no scale, one query row of scores in shared
+memory, not N x N, up to the 10,080-patch cap), and `vision_pool.comp` (3x3 average, sqrt(1152), standardise) are
+implemented. The patch embedding uses host im2col plus the existing F32 grouped GEMM; `rms_norm.comp` and
+`geglu_mul.comp` (tanh-GELU) are reused. `strata_vulkan_gemma4_vision_kernels_test` passes every block against a
+double reference: BF16 GEMM at k=16 and 4304; patch 2x3; positions 2x3; weighted/unweighted RMS; RoPE 2x3; attention
+2x3 with 6 patches; tanh-GELU; pool 6x9 -> 6 rows and the BF16 projection. No 27-block graph, weight upload, SVE
+output, text-side image mask or integration is in this story, so there is no encoder accuracy or end-to-end speed
+claim; the grouped BF16 GEMM is the chosen matrix path and the graph timing is still to be measured. `ctest` with the
+text model and mmproj is 22/22 (20 passed, 2 skipped; 416.77 s; kernel test 0.08 s, batch 245.16 s, text golden
+108.67 s, serve 57.06 s), and the text goldens are 4/4 MATCH. Details: VULKAN.md, "Vision (W8, milestone 2)".
+
 
 ## W9 — Setup, the server and the Terminal
 

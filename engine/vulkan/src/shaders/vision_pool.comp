@@ -1,0 +1,41 @@
+// vision_pool.comp - the Gemma 4 vision pooler: 3x3 non-overlapping average, sqrt(D), standardisation.
+//
+// The pooled grid has (pw/3) x (ph/3) rows in reading order.  The multiplication by sqrt(D) and the file's
+// (x - v.std_bias) * v.std_scale happen here; the final unweighted RMS norm and mm.input_projection are separate.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer BIAS { float bias[]; };
+layout(binding = 2) readonly buffer SCALE { float scale[]; };
+layout(binding = 3) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint pw;       // patches a row
+    uint d;        // embedding width
+    uint grid_x;   // pooled columns (pw / 3)
+    uint rows;     // pooled rows (grid_x * grid_y)
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.rows * pc.d) {
+        return;
+    }
+    const uint m = i / pc.d;
+    const uint c = i % pc.d;
+    const uint ox = m % pc.grid_x;
+    const uint oy = m / pc.grid_x;
+    const uint x0 = ox * 3u;
+    const uint y0 = oy * 3u;
+
+    float sum = 0.0;
+    for (uint ky = 0u; ky < 3u; ++ky) {
+        for (uint kx = 0u; kx < 3u; ++kx) {
+            sum += x[((y0 + ky) * pc.pw + (x0 + kx)) * pc.d + c];
+        }
+    }
+    const float pooled = sum / 9.0 * sqrt(float(pc.d));
+    result[m * pc.d + c] = (pooled - bias[c]) * scale[c];
+}

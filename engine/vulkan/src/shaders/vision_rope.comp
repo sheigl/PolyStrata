@@ -1,0 +1,45 @@
+// vision_rope.comp - Gemma 4's 2-D NEOX rotary on one token's Q or K head, in place.
+//
+// The head is two halves of 36 values.  The first half turns by the patch column, the second by the patch row; within
+// a half, pair (i, i + 18) turns by pos * theta^(-2 i / 36) (llama.cpp's ggml_rope_ext with n_dims = 36, NEOX,
+// theta = 100, and an offset of 36 for the second call).  The per-head RMS norm is applied before this.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(binding = 0) buffer H { float h[]; };
+
+layout(push_constant) uniform PC {
+    uint n;          // patches
+    uint pw;         // patches a row
+    uint n_head;
+    uint head_dim;   // 72
+    float theta;     // 100
+} pc;
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint token = gid / pc.n_head;
+    const uint head = gid % pc.n_head;
+    if (token >= pc.n) {
+        return;
+    }
+    const uint half_dim = pc.head_dim / 2u;
+    const uint pairs = half_dim / 2u;
+    const uint base = token * pc.n_head * pc.head_dim + head * pc.head_dim;
+    const uint col = token % pc.pw;
+    const uint row = token / pc.pw;
+    for (uint p = gl_LocalInvocationID.x; p < 2u * pairs; p += 32u) {
+        const uint part = p / pairs;
+        const uint i = p % pairs;
+        const float pos = float(part == 0u ? col : row);
+        const float angle = pos * pow(pc.theta, -2.0 * float(i) / float(half_dim));
+        const float c = cos(angle);
+        const float s = sin(angle);
+        const uint at = base + part * half_dim + i;
+        const float x0 = h[at];
+        const float x1 = h[at + pairs];
+        h[at] = x0 * c - x1 * s;
+        h[at + pairs] = x0 * s + x1 * c;
+    }
+}

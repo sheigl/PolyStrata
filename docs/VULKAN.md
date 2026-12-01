@@ -1199,6 +1199,46 @@ work-buffer size will be recorded with the encoder.
 SVE output, text-side image mask or image-token integration is implemented. No encoder accuracy is claimed. Vision is
 not on by default; the text-only paths are untouched.
 
+### Vision (W8, milestone 2): the encoder's kernel building blocks
+
+The kernel blocks the 27-block graph needs are implemented and checked independently; the graph itself and the SVE
+comparison are the next story (this milestone is split at the kernel-blocks / whole-encoder boundary).
+
+- `gemm_bf16.comp` — an eight-token grouped BF16 GEMM (matvec_bf16's row decode, one weight row read per eight
+  tokens). It is the encoder's matrix wrapper; the text model's `kind_of`/`k % 64` wrapper is not reused. It was
+  checked at k=16 and the FFN's k=4304.
+- `vision_position.comp` — patch embeddings plus the X table's column row, then the Y table's row.
+- `vision_rope.comp` — the 2-D NEOX rotary, theta 100: the first 36 values by the column, the second 36 by the row,
+  pairs 18 apart, `pos * theta^(-2i/36)`.
+- `vision_attention.comp` — full bidirectional attention, no score scale, one workgroup per (patch, head). It keeps
+  the query's N scores in shared memory (one row, not an N x N matrix; N up to the 10,080-patch cap needs 40 KiB,
+  within this card's 64 KiB), then does a two-pass block softmax and accumulates the 72 values. It is the
+  correctness-first path; the graph will decide whether to chunk queries further.
+- `vision_pool.comp` — 3x3 non-overlapping average, `sqrt(1152)`, then `(x - std_bias) * std_scale`; the final
+  unweighted RMS and `mm.input_projection` use `rms_norm` and `gemm_bf16`.
+- The patch embedding is a host im2col (16x16x3, no padding/bias) followed by the existing F32 grouped GEMM; the
+  activation is the existing `geglu_mul.comp` (tanh-GELU), fixed by the W8 choice.
+
+`strata_vulkan_gemma4_vision_kernels_test` checks every block against a double reference on the card:
+
+| check | result |
+| --- | --- |
+| `gemm_bf16`, 5 rows x 16 k x 9 tokens | ok |
+| `gemm_bf16`, 5 rows x 4304 k x 9 tokens | ok |
+| patch im2col + `gemm_f32`, 2x3 patches, 8 x 768 | ok |
+| X then Y positions, 2x3 grid | ok |
+| per-head RMS, weighted and unweighted | ok |
+| 2-D NEOX RoPE, 2x3 grid, theta 100 | ok |
+| bidirectional attention, 2x3 grid, 6 patches, no scale | ok |
+| tanh-GELU | ok |
+| pool/standardise/final RMS/BF16 projection, 6x9 -> 6 rows x 5 | ok |
+
+The test skips 77 without `STRATA_VK_MMPROJ` or a Vulkan compute device. `ctest` with the text model and mmproj is
+22/22 (20 passed, 2 skipped; kernel test 0.08 s, batch 245.16 s, text golden 108.67 s, serve 57.06 s, 416.77 s total),
+and the four text goldens are 4/4 MATCH. No 27-block graph, weight upload, SVE output or text-side image path is in
+this milestone, so there is no encoder accuracy claim and no end-to-end speed claim. The grouped BF16 GEMM was chosen
+over per-patch matvecs; the full graph timing is still to be measured when the graph is wired.
+
 ### W9 step 1: the resident `--serve` protocol
 
 W9's prerequisite is the resident protocol the server already speaks to an engine started as `[exe, "--serve", ...]`

@@ -1,0 +1,75 @@
+// gemm_bf16.comp - one BF16 weight row against a batch of fp32 vectors, eight tokens at a time.
+//
+// The BF16 twin of gemm_f32.comp: matvec_bf16's row decode, with the row read once and dotted against eight tokens,
+// then a transposed 64 x 8 reduction.  The vision tower's Q/K/V, attention output and FFN matrices are BF16; their
+// k (1152 or 4304) is a multiple of 8, which is all this kernel needs (the text wrapper's extra k % 64 rule does not
+// apply to the encoder).
+#version 450
+
+layout(local_size_x = 64) in;
+
+const uint TOKENS = 8u;
+
+layout(binding = 0) readonly buffer W { uvec4 w[]; };
+layout(binding = 1) readonly buffer X { vec4 x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;      // workgroups on x: the weight rows this dispatch computes
+    uint k;         // values a row
+    uint row0;      // the first row of the weight buffer this dispatch reads
+    uint x_base;    // token 0's first input value
+    uint x_stride;  // values between tokens in the input
+    uint y_base;    // token 0's first output value
+    uint y_stride;  // values between tokens in the output
+    uint n_tokens;  // the batch
+} pc;
+
+shared float red[64 * TOKENS];
+
+float bf16(uint bits) {
+    return uintBitsToFloat(bits << 16);
+}
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint k8 = pc.k / 8u;
+    const bool live = gl_WorkGroupID.x < pc.rows;
+    const uint base = row * k8;
+
+    for (uint g = 0u; g < pc.n_tokens; g += TOKENS) {
+        const uint nt = pc.n_tokens - g < TOKENS ? pc.n_tokens - g : TOKENS;
+        float acc[TOKENS];
+        for (uint t = 0u; t < TOKENS; ++t) {
+            acc[t] = 0.0;
+        }
+        if (live) {
+            for (uint i = lid; i < k8; i += 64u) {
+                const uvec4 v = w[base + i];
+                const vec4 lo = vec4(bf16(v.x & 0xffffu), bf16(v.x >> 16), bf16(v.y & 0xffffu), bf16(v.y >> 16));
+                const vec4 hi = vec4(bf16(v.z & 0xffffu), bf16(v.z >> 16), bf16(v.w & 0xffffu), bf16(v.w >> 16));
+                for (uint t = 0u; t < TOKENS; ++t) {
+                    if (t < nt) {
+                        const uint xo = (pc.x_base + (g + t) * pc.x_stride) >> 2;
+                        acc[t] += dot(lo, x[xo + 2u * i]) + dot(hi, x[xo + 2u * i + 1u]);
+                    }
+                }
+            }
+        }
+        for (uint t = 0u; t < TOKENS; ++t) {
+            red[lid * TOKENS + t] = t < nt ? acc[t] : 0.0;
+        }
+        barrier();
+        if (lid < nt) {
+            float total = 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                total += red[i * TOKENS + lid];
+            }
+            if (live) {
+                y[pc.y_base + (g + lid) * pc.y_stride + gl_WorkGroupID.x] = total;
+            }
+        }
+        barrier();
+    }
+}
