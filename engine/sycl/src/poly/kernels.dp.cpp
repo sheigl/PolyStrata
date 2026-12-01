@@ -38,25 +38,51 @@ template <typename W, bool BF16> void gemv_impl(const W* w, const float* x, floa
     // kernels.cu divides with floor: n_out / rows_per_x input rows a token, whatever is left of n_out reads the last
     // one.  A ceil here read one row past the caller's buffer whenever rows_per_x did not divide n_out.
     const int groups = rows_per_x > 0 ? n_out / rows_per_x : n_out;
+    const size_t g = (size_t) groups > 0 ? (size_t) groups : 1;
     sycl::queue& q = q_of(stream);
-    // One work-group of 32 is one (token, output row), a lane taking every 32nd value: the reads coalesce (the old
-    // shape had one work-item walking n_in alone, which is what kept the products at a few percent of the card's
-    // bandwidth) and the sum is the sub-group's.
-    q.parallel_for(sycl::nd_range<1>((size_t) n_out * (size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+    auto wv_of = [](W v) { return BF16 ? bf16_to_float((uint16_t) v) : (float) v; };
+
+    if (rows == 1) {
+        // One work-group of 32 is the output row, a lane taking every 32nd value: the reads coalesce and the sum is
+        // the sub-group's.  (A decode token is bandwidth-bound: 17 GB of weights a token.)
+        q.parallel_for(sycl::nd_range<1>((size_t) n_out * 32, 32), [=](sycl::nd_item<1> it) {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = (int) it.get_local_id(0);
+            const int o = (int) (it.get_global_id(0) / 32);
+            const W* wr = w + (size_t) o * (size_t) n_in;
+            const float* xr = x + (size_t) (o / rows_per_x) * (size_t) n_in;
+            float acc = 0.0f;
+            for (int i = lane; i < n_in; i += 32) acc += wv_of(wr[i]) * xr[i];
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) y[o] = acc;
+        });
+        return;
+    }
+
+    // A prompt batch: the weight row is read once and multiplied against AT tokens at a time, which is what makes
+    // prefill cheap - reading it once a token made a 256-token prompt read 4.4 TB.  One work-group of 32 is the
+    // output row, a lane holds AT accumulators and walks the row every 32nd value, then the block's sums are the
+    // sub-group's.
+    constexpr int AT = 16;
+    q.parallel_for(sycl::nd_range<1>((size_t) n_out * 32, 32), [=](sycl::nd_item<1> it) {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) it.get_local_id(0);
-        const int flat = (int) (it.get_global_id(0) / 32);
-        const int o = flat % n_out, t = flat / n_out;
+        const int o = (int) (it.get_global_id(0) / 32);
         const W* wr = w + (size_t) o * (size_t) n_in;
-        const size_t g = (size_t) groups > 0 ? (size_t) groups : 1;
-        const float* xr = x + (t * g + (size_t) (o / rows_per_x)) * (size_t) n_in;
-        float acc = 0.0f;
-        for (int i = lane; i < n_in; i += 32) {
-            const float wv = BF16 ? bf16_to_float((uint16_t) wr[i]) : (float) wr[i];
-            acc += wv * xr[i];
+        const size_t xo = (size_t) (o / rows_per_x) * (size_t) n_in;
+        for (int t0 = 0; t0 < rows; t0 += AT) {
+            const int nt = rows - t0 < AT ? rows - t0 : AT;
+            float acc[AT];
+            for (int a = 0; a < AT; ++a) acc[a] = 0.0f;
+            for (int i = lane; i < n_in; i += 32) {
+                const float wv = wv_of(wr[i]);
+                for (int a = 0; a < nt; ++a) acc[a] += wv * x[(size_t) (t0 + a) * g * (size_t) n_in + xo + i];
+            }
+            for (int a = 0; a < nt; ++a) acc[a] = sycl::reduce_over_group(sg, acc[a], sycl::plus<float>());
+            if (lane == 0) {
+                for (int a = 0; a < nt; ++a) y[(size_t) (t0 + a) * (size_t) n_out + o] = acc[a];
+            }
         }
-        acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-        if (lane == 0) y[t * (size_t) n_out + o] = acc;
     });
 }
 

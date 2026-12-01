@@ -136,6 +136,8 @@ void* staging_for(size_t n) {
 
 Error do_copy(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s) {
     if (bytes == 0) return kSuccess;
+    // a failed allocation upstream leaves a null here; saying so beats a memset/memcpy that faults
+    if (!dst || !src) return fail(kErrorInvalidValue);
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
     sycl::queue& q = queue_of(s);
@@ -167,6 +169,7 @@ Error do_copy(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s)
 
 Error do_memset(void* p, int value, size_t bytes, Stream s) {
     if (bytes == 0) return kSuccess;
+    if (!p) return fail(kErrorInvalidValue);
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
     try {
