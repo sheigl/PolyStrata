@@ -69,6 +69,8 @@ struct Runtime {
     std::unique_ptr<sycl::context> context;
     std::vector<std::unique_ptr<sycl::queue>> queues;   // one per device, in order, for the default stream
     std::mutex mu;
+    std::mutex streams_mu;                     // the queues streams created, so device_synchronize() drains them too
+    std::vector<StreamImpl*> streams;
     std::unordered_map<void*, Alloc> allocs;
     void* staging = nullptr;                              // USM host scratch for non-USM copies
     size_t staging_bytes = 0;
@@ -477,6 +479,10 @@ Error stream_create(Stream* s, unsigned) {
     try {
         auto q = std::make_unique<sycl::queue>(*r.context, r.devices[(size_t) r.current], sycl::property::queue::in_order{});
         auto* impl = new StreamImpl{std::move(q), r.current};
+        {
+            std::lock_guard<std::mutex> lock(r.streams_mu);
+            r.streams.push_back(impl);
+        }
         *s = impl;
         return kSuccess;
     } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorMemoryAllocation); }
@@ -487,6 +493,11 @@ Error stream_destroy(Stream s) {
     try {
         s->q->wait();
     } catch (const sycl::exception& exc) { rt().last_error = exc.what();
+    }
+    {
+        std::lock_guard<std::mutex> lock(rt().streams_mu);
+        auto& v = rt().streams;
+        v.erase(std::remove(v.begin(), v.end(), s), v.end());
     }
     delete s;
     return kSuccess;
