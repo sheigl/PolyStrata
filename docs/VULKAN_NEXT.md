@@ -1305,6 +1305,22 @@ claim; the grouped BF16 GEMM is the chosen matrix path and the graph timing is s
 text model and mmproj is 22/22 (20 passed, 2 skipped; 416.77 s; kernel test 0.08 s, batch 245.16 s, text golden
 108.67 s, serve 57.06 s), and the text goldens are 4/4 MATCH. Details: VULKAN.md, "Vision (W8, milestone 2)".
 
+**Status (2026-12-01): milestone 2b implemented — the whole 27-block encoder runs and writes SVE; the SVE cosine is
+NOT RUN.** `src/gemma4_vision_encoder.{hpp,cpp}` is the standalone `Gemma4VisionEncoder`: it uploads the 356 tensors
+(1.1127 GiB), runs the patch/position graph, the 27 blocks, the pooler and the 2816-wide projection, and writes the
+SVE1 record (`0x31455653, rows, nx, ny, dim` then rows). The attention is a tiled kernel (8-query tiles, 32-key
+chunks, 25,152 bytes shared, online softmax, no N x N); a first per-query version reset the context on the 4,000-patch
+fixture, the tiled one runs it. The graph uses the eight-token grouped BF16 GEMM, `vision_rms_norm`/`vision_geglu_mul`
+with offsets, and per-layer/per-stage sequences to keep dispatches bounded. Measured on RADV POLARIS10 (RX 580,
+8 GiB): shapes.png 104 rows, 5.340 s, 100.2 MiB work; code4217.png 153 rows, 9.851 s, 147.5 MiB; big1024.png 441 rows,
+53.509 s, 425.0 MiB. The shapes SVE is byte-identical across two runs. No llama.cpp tanh-GELU/PAD_NONE reference SVE
+was available here, so the global-cosine gate is **NOT RUN** and no accuracy claim is made; the independent evidence
+is the per-stage kernel test. `ctest` with text model + mmproj is 23/23 (21 passed, 2 skipped without
+`STRATA_VK_DRAFT`; encoder 7.77 s, kernel 2.29 s, batch 290.42 s, text golden 173.27 s, serve 86.66 s; 566.92 s), and
+the text goldens are 4/4 MATCH. Memory: the 1.1127 GiB weights and 100-425 MiB work buffers must be allocated before
+the text expert-cache budget in the text-integration milestone. No text-side image mask/integration and no W7 work
+yet. Details: VULKAN.md, "Vision (W8, milestone 2b)".
+
 
 ## W9 — Setup, the server and the Terminal
 

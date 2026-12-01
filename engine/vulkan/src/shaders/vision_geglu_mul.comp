@@ -1,0 +1,24 @@
+// vision_geglu_mul.comp - tanh-GELU(gate) * up with a starting offset.
+//
+// The pooled picture can have 10080 patches and a 4304-wide FFN: 43.4M elements, more than one Vulkan dispatch's
+// 65535 x 256 invocations.  The encoder issues bounded chunks with `offset`; the formula is geglu_mul.comp's.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer G { float gate[]; };
+layout(binding = 1) readonly buffer U { float up[]; };
+layout(binding = 2) writeonly buffer O { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint offset;
+} pc;
+
+void main() {
+    const uint i = pc.offset + gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        const float g = gate[i];
+        result[i] = 0.5 * g * (1.0 + tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * up[i];
+    }
+}

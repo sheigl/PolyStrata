@@ -1,0 +1,46 @@
+// vision_rms_norm.comp - rms_norm.comp with a first-row offset.
+//
+// The encoder normalises one 72-value row per (patch, head): the 1120-row cap is 161,280 rows, more than one Vulkan
+// dispatch's 65,535 x 256 invocations.  The encoder issues bounded row chunks with `row0`; the arithmetic is
+// rms_norm.comp's (one workgroup per row, a 256-thread sum, x * rsqrt(mean(x^2)+eps) * w * scale).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint row0;
+    uint n;
+    float eps;
+    float scale;
+} pc;
+
+shared float sums[256];
+
+void main() {
+    const uint row = pc.row0 + gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint base = row * pc.n;
+
+    float sum = 0.0;
+    for (uint i = lid; i < pc.n; i += 256u) {
+        const float v = x[base + i];
+        sum += v * v;
+    }
+    sums[lid] = sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sums[lid] += sums[lid + stride];
+        }
+        barrier();
+    }
+
+    const float inv = inversesqrt(sums[0] / float(pc.n) + pc.eps);
+    for (uint i = lid; i < pc.n; i += 256u) {
+        y[base + i] = x[base + i] * inv * w[i] * pc.scale;
+    }
+}

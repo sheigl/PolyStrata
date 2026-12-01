@@ -10,6 +10,7 @@ layout(local_size_x = 32) in;
 layout(binding = 0) buffer H { float h[]; };
 
 layout(push_constant) uniform PC {
+    uint token0;     // the first patch of this chunk
     uint n;          // patches
     uint pw;         // patches a row
     uint n_head;
@@ -19,7 +20,7 @@ layout(push_constant) uniform PC {
 
 void main() {
     const uint gid = gl_WorkGroupID.x;
-    const uint token = gid / pc.n_head;
+    const uint token = pc.token0 + gid / pc.n_head;
     const uint head = gid % pc.n_head;
     if (token >= pc.n) {
         return;

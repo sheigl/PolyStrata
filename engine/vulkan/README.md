@@ -25,6 +25,7 @@ cmake --build build-vulkan -j
 ./build-vulkan/strata_vulkan_gguf_test             # the GGUF reader, no model needed
 ./build-vulkan/strata_vulkan_gemma4_vision_loader_test  # the mmproj loader's refusals, synthetic
 ./build-vulkan/strata_vulkan_gemma4_vision_kernels_test # W8 milestone-2 kernels, needs STRATA_VK_MMPROJ
+./build-vulkan/strata_vulkan_gemma4_vision_encoder_test  # W8 encoder + SVE, needs STRATA_VK_MMPROJ
 ctest --test-dir build-vulkan --output-on-failure  # see Tests below
 ```
 
@@ -58,16 +59,18 @@ when it is installed.
 ## Tests
 
 `ctest` runs the kernel, reader, loop-plan, attention, sampler, expert-cache, scale, transfer and Gemma 4 kernel,
-attention and tokenizer tests, plus the W8 mmproj loader/image test and the W8 milestone-2 kernel checks. The Gemma 4
-tokenizer test and the golden check need `STRATA_VK_MODEL`; the real vision and kernel tests need
-`STRATA_VK_MMPROJ` (the image test also needs the three checked-in pictures); without those they return 77 and ctest
-reports them as skipped. The loader-refusal test is synthetic and always runs. The tests that need the card return 77
-when there is no Vulkan compute device. The golden check is the slow one: **about two minutes** on the RX 580,
-because it generates four short texts one token at a time and compares every byte.
+attention and tokenizer tests, plus the W8 mmproj loader/image test, the W8 milestone-2 kernel checks and the
+standalone vision encoder. The Gemma 4 tokenizer test and the golden check need `STRATA_VK_MODEL`; the real vision,
+kernel and encoder tests need `STRATA_VK_MMPROJ` (the image test also needs the three checked-in pictures); without
+those they return 77 and ctest reports them as skipped. The loader-refusal test is synthetic and always runs. The
+tests that need the card return 77 when there is no Vulkan compute device. The golden check is the slow one: **about
+two minutes** on the RX 580, because it generates four short texts one token at a time and compares every byte.
 
 ```sh
 STRATA_VK_MMPROJ=/path/mmproj.gguf ./build-vulkan/strata_vulkan_gemma4_vision_test
 STRATA_VK_MMPROJ=/path/mmproj.gguf ./build-vulkan/strata_vulkan_gemma4_vision_kernels_test
+STRATA_VK_MMPROJ=/path/mmproj.gguf STRATA_VK_VISION_SVE_DIR=/tmp/sve ./build-vulkan/strata_vulkan_gemma4_vision_encoder_test
+STRATA_VK_VISION_ALL=1 …   # the encoder test over all three checked-in pictures
 ```
 
 Tests that need a real file and are run by hand:

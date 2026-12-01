@@ -1195,9 +1195,8 @@ and its work buffers **before** `Gemma4Model` computes the expert-cache budget; 
 does not change the text model's budget or its four goldens. The 1120-row cap bounds the largest work set; the exact
 work-buffer size will be recorded with the encoder.
 
-**Limits.** No patch embedding, position lookup, 27-block graph, vision RoPE, attention, pool/standardize/projection,
-SVE output, text-side image mask or image-token integration is implemented. No encoder accuracy is claimed. Vision is
-not on by default; the text-only paths are untouched.
+**Limits.** This section covers the loader and picture preparation only; the encoder graph is milestone 2b below,
+and the text-side integration remains later. Vision is not on by default; the text-only paths are untouched.
 
 ### Vision (W8, milestone 2): the encoder's kernel building blocks
 
@@ -1210,14 +1209,16 @@ comparison are the next story (this milestone is split at the kernel-blocks / wh
 - `vision_position.comp` — patch embeddings plus the X table's column row, then the Y table's row.
 - `vision_rope.comp` — the 2-D NEOX rotary, theta 100: the first 36 values by the column, the second 36 by the row,
   pairs 18 apart, `pos * theta^(-2i/36)`.
-- `vision_attention.comp` — full bidirectional attention, no score scale, one workgroup per (patch, head). It keeps
-  the query's N scores in shared memory (one row, not an N x N matrix; N up to the 10,080-patch cap needs 40 KiB,
-  within this card's 64 KiB), then does a two-pass block softmax and accumulates the 72 values. It is the
-  correctness-first path; the graph will decide whether to chunk queries further.
+- `vision_attention.comp` — full bidirectional attention, no score scale. The final version is a tiled kernel: one
+  workgroup per 8-query tile of one head, 32-key chunks in shared memory, and an online softmax; it is 25,152 bytes
+  of shared memory, not an N x N matrix, and supports the 10,080-patch cap. (The first per-query version reset the
+  context on the 4,000-patch fixture; the graph uses the tiled one.)
 - `vision_pool.comp` — 3x3 non-overlapping average, `sqrt(1152)`, then `(x - std_bias) * std_scale`; the final
-  unweighted RMS and `mm.input_projection` use `rms_norm` and `gemm_bf16`.
+  unweighted RMS and `mm.input_projection` use `vision_rms_norm` and `gemm_bf16`.
+- `vision_rms_norm.comp` and `vision_geglu_mul.comp` — the same arithmetic with a starting row/element offset, so the
+  1120-row cap's per-head norm and FFN activation can be dispatched in bounded chunks.
 - The patch embedding is a host im2col (16x16x3, no padding/bias) followed by the existing F32 grouped GEMM; the
-  activation is the existing `geglu_mul.comp` (tanh-GELU), fixed by the W8 choice.
+  activation is tanh-GELU, fixed by the W8 choice.
 
 `strata_vulkan_gemma4_vision_kernels_test` checks every block against a double reference on the card:
 
@@ -1225,19 +1226,65 @@ comparison are the next story (this milestone is split at the kernel-blocks / wh
 | --- | --- |
 | `gemm_bf16`, 5 rows x 16 k x 9 tokens | ok |
 | `gemm_bf16`, 5 rows x 4304 k x 9 tokens | ok |
+| `gemm_bf16`, 1152 rows x 4304 k x 3969 tokens | ok |
 | patch im2col + `gemm_f32`, 2x3 patches, 8 x 768 | ok |
 | X then Y positions, 2x3 grid | ok |
 | per-head RMS, weighted and unweighted | ok |
+| large RMS, 3969 rows x 1152 | ok |
 | 2-D NEOX RoPE, 2x3 grid, theta 100 | ok |
 | bidirectional attention, 2x3 grid, 6 patches, no scale | ok |
+| large attention, 3969 patches x 16 heads | ok |
 | tanh-GELU | ok |
 | pool/standardise/final RMS/BF16 projection, 6x9 -> 6 rows x 5 | ok |
 
-The test skips 77 without `STRATA_VK_MMPROJ` or a Vulkan compute device. `ctest` with the text model and mmproj is
-22/22 (20 passed, 2 skipped; kernel test 0.08 s, batch 245.16 s, text golden 108.67 s, serve 57.06 s, 416.77 s total),
-and the four text goldens are 4/4 MATCH. No 27-block graph, weight upload, SVE output or text-side image path is in
-this milestone, so there is no encoder accuracy claim and no end-to-end speed claim. The grouped BF16 GEMM was chosen
-over per-patch matvecs; the full graph timing is still to be measured when the graph is wired.
+The test skips 77 without `STRATA_VK_MMPROJ` or a Vulkan compute device. This section is the kernel-block story; the
+whole graph, weight upload, SVE and timings are milestone 2b below, so the kernel checks make no encoder accuracy
+claim. The grouped BF16 GEMM was chosen over per-patch matvecs; the graph timing is measured in 2b.
+
+### Vision (W8, milestone 2b): the 27-block encoder, SVE record and timings
+
+`src/gemma4_vision_encoder.{hpp,cpp}` is the standalone `Gemma4VisionEncoder` (not `Gemma4Model`). It uploads the
+mmproj's 356 tensors (1,194,805,440 bytes; 1.1127 GiB) and runs: host im2col 16x16x3 + the F32 patch grouped GEMM;
+X then Y position rows; 27 blocks with the weighted/unweighted per-head norms, 2-D NEOX RoPE theta 100, full
+bidirectional attention scale 1.0, the BF16 output/FFN projections, the tanh-GELU FFN and both residual/norm pairs;
+then the 3x3 pool, `sqrt(1152)`, `(x - std_bias) * std_scale`, the unweighted RMS and `mm.input_projection` to 2816.
+The matrix path is the eight-token grouped BF16 GEMM from milestone 2a; the text model's `kind_of`/`k % 64` wrapper is
+not used.
+
+**Attention.** One workgroup per (8-query tile, head), K/V loaded in 32-key chunks into shared memory, and an online
+per-query softmax over the chunks. The shared set is 25,152 bytes (Q 8x72, K/V 32x72, scores 8x32, accumulator 8x72
+and reductions), not an N x N matrix; the 1120-row/10,080-patch cap is within it. A first per-query kernel was too
+heavy for the 4,000-patch fixture and reset the context; the tiled kernel runs it. The row/workgroup limits are also
+respected by chunked RMS, RoPE and tanh-GELU dispatches and per-layer/per-stage sequences.
+
+**SVE.** `strata_vulkan_gemma4_vision_encoder_test` writes SVE1 records (`int32 {0x31455653, rows, nx, ny, dim}` then
+the f32 rows; `nx = rows`, `ny = 1`, `dim = 2816`) for the fixtures in `STRATA_VK_VISION_SVE_DIR` (default a temporary
+folder). The shapes record is byte-identical across two runs after the attention row-state race was fixed. A
+llama.cpp tanh-GELU/PAD_NONE reference SVE was not generated in this environment, so **the SVE cosine is NOT RUN** and
+no accuracy claim is made. The independent evidence is the per-stage kernel test (patch convolution, positions,
+weighted/unweighted RMS, 2-D RoPE, bidirectional attention, tanh-GELU, pool/standardise/projection) plus the graph's
+shape/finiteness/determinism checks.
+
+**Measured (RADV POLARIS10, RX 580, 8 GiB; this box):**
+
+| fixture | source | prepared | rows | encoder | work buffers |
+| --- | --- | --- | ---: | ---: | ---: |
+| `shapes.png` | 640x400 | 624x384 | 104 | 5.340 s | 100.2 MiB |
+| `code4217.png` | 800x450 | 816x432 | 153 | 9.851 s | 147.5 MiB |
+| `big1024.png` | 1024x1024 | 1008x1008 | 441 | 53.509 s | 425.0 MiB |
+
+The weights are 1.1127 GiB. These are encoder-only times, one run each; the card is shared. `ctest` with the text
+model and mmproj is 23/23 (21 passed, 2 skipped without `STRATA_VK_DRAFT`; encoder 7.77 s for the default shapes case,
+kernel 2.29 s, batch 290.42 s, text golden 173.27 s, serve 86.66 s; 566.92 s total). The four text goldens are 4/4
+MATCH.
+
+**Memory.** The encoder's 1.1127 GiB of weights and its 100-425 MiB of work buffers must be allocated **before** the
+text model's expert-cache budget when the two are used together (the text integration is a later story). This
+milestone allocates nothing in the text path; `Gemma4Model` and the four goldens are unchanged.
+
+**Limits.** No text-side image mask, image-token integration, `GENI`/SVE serving or W7 work. The SVE cosine is NOT
+RUN; no encoder accuracy is claimed. The graph is correctness-first: one attention workgroup per eight queries, no
+query/key GEMM pipeline, and the measured times above are the accepted first-pass numbers.
 
 ### W9 step 1: the resident `--serve` protocol
 

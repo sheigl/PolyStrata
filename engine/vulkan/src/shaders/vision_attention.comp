@@ -1,15 +1,16 @@
-// vision_attention.comp - full bidirectional attention for one query head of one patch, without an N x N matrix.
+// vision_attention.comp - full bidirectional attention for a tile of 8 query patches of one head.
 //
-// One workgroup per (patch, head).  Q is loaded to shared, every key's score is written to a shared array of CAP
-// entries (the encoder's row cap bounds it), then a block max/sum makes the softmax and the 72 output values are
-// accumulated over the keys.  The score scale is 1.0, as Gemma 4's vision graph has it, and the row set is every
-// patch: the encoder is bidirectional, unlike the text model's causal attention.
+// One workgroup per (query tile, head).  K and V are loaded in 32-key chunks into shared memory once per 8 queries,
+// so the kernel does not re-read the whole key/value table for every patch and does not materialise an N x N score
+// matrix.  A two-pass online softmax runs per query row over the chunk; the score scale is 1.0 (Gemma 4's vision
+// graph has no 1/sqrt(head_dim)), and every key is visible (the encoder is bidirectional).
 #version 450
 
 layout(local_size_x = 256) in;
 
-layout(constant_id = 0) const uint CAP = 64u;
-layout(constant_id = 1) const uint HD = 72u;
+const uint Q_TILE = 8u;
+const uint K_CHUNK = 32u;
+const uint HD = 72u;
 
 layout(binding = 0) readonly buffer Q { float q[]; };
 layout(binding = 1) readonly buffer K { float k[]; };
@@ -22,8 +23,13 @@ layout(push_constant) uniform PC {
     uint n_embd;
 } pc;
 
-shared float qs[HD];
-shared float scores[CAP];
+shared float qs[Q_TILE * HD];
+shared float ks[K_CHUNK * HD];
+shared float vs[K_CHUNK * HD];
+shared float scores[Q_TILE * K_CHUNK];
+shared float acc[Q_TILE * HD];
+shared float row_max[Q_TILE];
+shared float row_sum[Q_TILE];
 shared float part[256];
 
 float block_max(float v) {
@@ -53,46 +59,101 @@ float block_sum(float v) {
 }
 
 void main() {
-    const uint token = gl_WorkGroupID.x;
+    const uint tile = gl_WorkGroupID.x;
     const uint head = gl_WorkGroupID.y;
     const uint n = pc.n_patches;
     const uint D = pc.n_embd;
     const uint lid = gl_LocalInvocationID.x;
-    if (token >= n || head >= pc.n_head || n > CAP) {
+    const uint q0 = tile * Q_TILE;
+    if (q0 >= n || head >= pc.n_head) {
         return;
     }
 
-    const uint qbase = token * D + head * HD;
-    const uint kbase = head * HD;
-    for (uint d = lid; d < HD; d += 256u) {
-        qs[d] = q[qbase + d];
+    for (uint i = lid; i < Q_TILE * HD; i += 256u) {
+        const uint row = i / HD;
+        const uint d = i % HD;
+        const uint token = q0 + row;
+        qs[i] = token < n ? q[token * D + head * HD + d] : 0.0;
+        acc[i] = 0.0;
+    }
+    if (lid < Q_TILE) {
+        row_max[lid] = -uintBitsToFloat(0x7F800000u);
+        row_sum[lid] = 0.0;
     }
     barrier();
 
-    float local_max = -uintBitsToFloat(0x7F800000u);
-    for (uint j = lid; j < n; j += 256u) {
-        float dot = 0.0;
-        for (uint d = 0u; d < HD; ++d) {
-            dot += qs[d] * k[j * D + kbase + d];
+    for (uint k0 = 0u; k0 < n; k0 += K_CHUNK) {
+        const uint nk = n - k0 < K_CHUNK ? n - k0 : K_CHUNK;
+        for (uint i = lid; i < K_CHUNK * HD; i += 256u) {
+            const uint row = i / HD;
+            const uint d = i % HD;
+            const uint key = k0 + row;
+            ks[i] = key < n ? k[key * D + head * HD + d] : 0.0;
+            vs[i] = key < n ? v[key * D + head * HD + d] : 0.0;
         }
-        scores[j] = dot;
-        local_max = max(local_max, dot);
-    }
-    const float mx = block_max(local_max);
+        barrier();
 
-    float local_sum = 0.0;
-    for (uint j = lid; j < n; j += 256u) {
-        const float e = exp(scores[j] - mx);
-        scores[j] = e;
-        local_sum += e;
-    }
-    const float inv = 1.0 / block_sum(local_sum);
-
-    for (uint d = lid; d < HD; d += 256u) {
-        float sum = 0.0;
-        for (uint j = 0u; j < n; ++j) {
-            sum += scores[j] * v[j * D + kbase + d];
+        for (uint i = lid; i < Q_TILE * K_CHUNK; i += 256u) {
+            const uint row = i / K_CHUNK;
+            const uint kk = i % K_CHUNK;
+            float dot = 0.0;
+            if (kk < nk && q0 + row < n) {
+                for (uint d = 0u; d < HD; ++d) {
+                    dot += qs[row * HD + d] * ks[kk * HD + d];
+                }
+            } else {
+                dot = -uintBitsToFloat(0x7F800000u);
+            }
+            scores[i] = dot;
         }
-        result[qbase + d] = sum * inv;
+        barrier();
+
+        for (uint row = 0u; row < Q_TILE; ++row) {
+            if (q0 + row >= n) {
+                continue;
+            }
+            float local_max = -uintBitsToFloat(0x7F800000u);
+            for (uint kk = lid; kk < nk; kk += 256u) {
+                local_max = max(local_max, scores[row * K_CHUNK + kk]);
+            }
+            const float cmax = block_max(local_max);
+            const float old_max = row_max[row];
+            const float old_sum = row_sum[row];
+            barrier();   // every thread has read the row's running softmax state before it is updated
+            const float new_max = max(old_max, cmax);
+            const float old_scale = exp(old_max - new_max);
+
+            float local_sum = 0.0;
+            for (uint kk = lid; kk < nk; kk += 256u) {
+                const float e = exp(scores[row * K_CHUNK + kk] - new_max);
+                scores[row * K_CHUNK + kk] = e;
+                local_sum += e;
+            }
+            const float csum = block_sum(local_sum);
+            if (lid == 0u) {
+                row_sum[row] = old_sum * old_scale + csum;
+                row_max[row] = new_max;
+            }
+            barrier();
+
+            for (uint d = lid; d < HD; d += 256u) {
+                float sum = acc[row * HD + d] * old_scale;
+                for (uint kk = 0u; kk < nk; ++kk) {
+                    sum += scores[row * K_CHUNK + kk] * vs[kk * HD + d];
+                }
+                acc[row * HD + d] = sum;
+            }
+            barrier();
+        }
+        barrier();
+    }
+
+    for (uint i = lid; i < Q_TILE * HD; i += 256u) {
+        const uint row = i / HD;
+        const uint d = i % HD;
+        const uint token = q0 + row;
+        if (token < n) {
+            result[token * D + head * HD + d] = acc[i] / row_sum[row];
+        }
     }
 }

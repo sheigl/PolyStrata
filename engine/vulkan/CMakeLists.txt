@@ -34,7 +34,7 @@ set(STRATA_VK_SHADERS rms_norm q_rope matvec_f32 matvec_bf16 matvec_q8_0 matvec_
     gemm_f32 gemm_q8_0 gemm_q5_0 gemm_q4_k gemm_q6_k embed_q6k_rows qk_rope_batch attn_gemma4_batch
     router_softmax_topk_rows gather_rows scatter_rows geglu_mul_rows moe_sum_rows attn_batch
     qk_rope_fp16 qk_rope_batch_fp16 attn_gemma4_fp16 attn_gemma4_batch_fp16 attn_batch_fp16
-    gemm_bf16 vision_position vision_rope vision_attention vision_pool)
+    gemm_bf16 vision_position vision_rope vision_attention vision_pool vision_geglu_mul vision_rms_norm)
 set(STRATA_VK_SHADER_FILES "")
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 foreach(shader ${STRATA_VK_SHADERS})
@@ -57,7 +57,7 @@ target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # Gemma 4's model module: the weights, the buffers and the one-token graph, over the shaders above.  It is its own
 # library because it compiles the generated shader headers in, the way the runners do.
 add_library(strata_vulkan_gemma4 STATIC src/gemma4_model.cpp src/gemma4_draft.cpp src/gemma4_vision.cpp
-    ${STRATA_VK_SHADER_FILES})
+    src/gemma4_vision_encoder.cpp ${STRATA_VK_SHADER_FILES})
 target_include_directories(strata_vulkan_gemma4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/stb)
 target_link_libraries(strata_vulkan_gemma4 PUBLIC strata_vulkan)
@@ -167,6 +167,16 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_gemma4_vision_kernels_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_gemma4_vision_kernels_test COMMAND strata_vulkan_gemma4_vision_kernels_test)
   set_tests_properties(strata_vulkan_gemma4_vision_kernels_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # W8 milestone 2b: the standalone 27-block encoder over the real mmproj, one fixture by default (all three with
+  # STRATA_VK_VISION_ALL=1), writing the SVE1 record and reporting the measured time/rows.  No llama.cpp tanh-GELU/
+  # PAD_NONE oracle is available here, so it makes no cosine claim.
+  add_executable(strata_vulkan_gemma4_vision_encoder_test tests/gemma4_vision_encoder_test.cpp)
+  target_compile_definitions(strata_vulkan_gemma4_vision_encoder_test PRIVATE
+      STRATA_VK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(strata_vulkan_gemma4_vision_encoder_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_gemma4_vision_encoder_test COMMAND strata_vulkan_gemma4_vision_encoder_test)
+  set_tests_properties(strata_vulkan_gemma4_vision_encoder_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
   # W4a: the Q4_0 matvec (matvec_q4_0.comp) against a host dequantizer written from the format's formula, over a
   # synthetic sweep and the real draft tensors, and the gemma4-assistant draft loader (src/gemma4_draft.cpp) against

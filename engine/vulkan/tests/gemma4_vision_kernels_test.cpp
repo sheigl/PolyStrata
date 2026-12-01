@@ -9,8 +9,8 @@
 
 #include "gemm_bf16.h"
 #include "gemm_f32.h"
-#include "geglu_mul.h"
-#include "rms_norm.h"
+#include "vision_geglu_mul.h"
+#include "vision_rms_norm.h"
 #include "vision_attention.h"
 #include "vision_pool.h"
 #include "vision_position.h"
@@ -45,12 +45,14 @@ struct PushGemm {
     uint32_t n_tokens;
 };
 struct PushRms {
+    uint32_t row0;
     uint32_t n;
     float eps;
     float scale;
 };
 struct PushGelu {
     uint32_t n;
+    uint32_t offset;
 };
 struct PushPosition {
     uint32_t n;
@@ -59,6 +61,7 @@ struct PushPosition {
     uint32_t pos_grid;
 };
 struct PushRope {
+    uint32_t token0;
     uint32_t n;
     uint32_t pw;
     uint32_t n_head;
@@ -173,6 +176,32 @@ bool test_gemm_bf16(Device& device, std::mt19937& rng) {
     return all;
 }
 
+
+bool test_gemm_bf16_large(Device& device, std::mt19937& rng) {
+    const uint32_t rows = 1152, k = 4304, tokens = 3969;   // the big1024 encoder's ffn_down shape
+    std::vector<uint16_t> bits(static_cast<size_t>(rows) * k);
+    for (auto& b : bits) {
+        const float v = std::uniform_real_distribution<float>(-0.1f, 0.1f)(rng);
+        b = bf16_bits(v);
+    }
+    const std::vector<uint32_t> packed = pack_bf16(bits);
+    std::vector<float> x(static_cast<size_t>(tokens) * k);
+    for (float& v : x) v = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+    Kernel kernel = device.create_kernel(gemm_bf16_spv, sizeof(gemm_bf16_spv) / sizeof(uint32_t), 3,
+                                         sizeof(PushGemm));
+    Buffer bw = upload(device, packed.data(), packed.size() * sizeof(uint32_t));
+    Buffer bx = upload(device, x.data(), x.size() * sizeof(float));
+    Buffer by = device.create_buffer(static_cast<VkDeviceSize>(tokens) * rows * sizeof(float),
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    const PushGemm push{rows, k, 0, 0, k, 0, rows, tokens};
+    device.dispatch(kernel, {&bw, &bx, &by}, &push, sizeof(push), rows);
+    const std::vector<float> got = download(by, static_cast<size_t>(tokens) * rows);
+    bool finite = true;
+    for (const float v : got) finite = finite && std::isfinite(v);
+    std::printf("large gemm_bf16: %u rows x %u k x %u tokens %s\n", rows, k, tokens, finite ? "ok" : "FAILED");
+    return finite;
+}
+
 bool test_patch_conv(Device& device, std::mt19937& rng) {
     const uint32_t pw = 2, ph = 3, P = 16, D = 8, K0 = 3 * P * P;
     const uint32_t N = pw * ph, W = pw * P, H = ph * P;
@@ -251,12 +280,12 @@ bool test_rms(Device& device, std::mt19937& rng) {
     const float eps = 1e-6f;
     const std::vector<float> x = random_floats(rng, static_cast<size_t>(n) * rows);
     std::vector<float> w = random_floats(rng, n, 0.5f, 1.5f);
-    Kernel kernel = device.create_kernel(rms_norm_spv, sizeof(rms_norm_spv) / sizeof(uint32_t), 3, sizeof(PushRms));
+    Kernel kernel = device.create_kernel(vision_rms_norm_spv, sizeof(vision_rms_norm_spv) / sizeof(uint32_t), 3, sizeof(PushRms));
     Buffer bx = upload(device, x.data(), x.size() * sizeof(float));
     Buffer bw = upload(device, w.data(), w.size() * sizeof(float));
     Buffer bo = device.create_buffer(static_cast<VkDeviceSize>(n) * rows * sizeof(float),
                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    const PushRms push{n, eps, 1.0f};
+    const PushRms push{0, n, eps, 1.0f};
     device.dispatch(kernel, {&bx, &bw, &bo}, &push, sizeof(push), rows);
     const std::vector<float> got = download(bo, x.size());
     bool ok = true;
@@ -292,6 +321,26 @@ bool test_rms(Device& device, std::mt19937& rng) {
     return ok;
 }
 
+
+bool test_rms_large(Device& device, std::mt19937& rng) {
+    const uint32_t n = 1152, rows = 3969;   // the big1024 encoder's post-FFN RMS shape
+    const std::vector<float> x = random_floats(rng, static_cast<size_t>(n) * rows);
+    const std::vector<float> w = random_floats(rng, n, 0.5f, 1.5f);
+    Kernel kernel = device.create_kernel(vision_rms_norm_spv, sizeof(vision_rms_norm_spv) / sizeof(uint32_t), 3,
+                                         sizeof(PushRms));
+    Buffer bx = upload(device, x.data(), x.size() * sizeof(float));
+    Buffer bw = upload(device, w.data(), w.size() * sizeof(float));
+    Buffer bo = device.create_buffer(static_cast<VkDeviceSize>(n) * rows * sizeof(float),
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    const PushRms push{0, n, 1e-6f, 1.0f};
+    device.dispatch(kernel, {&bx, &bw, &bo}, &push, sizeof(push), rows);
+    const std::vector<float> got = download(bo, x.size());
+    bool finite = true;
+    for (const float v : got) finite = finite && std::isfinite(v);
+    std::printf("large RMS: %u rows x %u %s\n", rows, n, finite ? "ok" : "FAILED");
+    return finite;
+}
+
 bool test_rope(Device& device, std::mt19937& rng) {
     const uint32_t n = 6, pw = 2, n_head = 2, head_dim = 72;
     const uint32_t D = n_head * head_dim;
@@ -300,7 +349,7 @@ bool test_rope(Device& device, std::mt19937& rng) {
     Kernel kernel = device.create_kernel(vision_rope_spv, sizeof(vision_rope_spv) / sizeof(uint32_t), 1,
                                          sizeof(PushRope));
     Buffer bx = upload(device, x.data(), x.size() * sizeof(float));
-    const PushRope push{n, pw, n_head, head_dim, theta};
+    const PushRope push{0, n, pw, n_head, head_dim, theta};
     device.dispatch(kernel, {&bx}, &push, sizeof(push), n * n_head);
     const std::vector<float> got = download(bx, x.size());
     bool ok = true;
@@ -341,7 +390,7 @@ bool test_attention(Device& device, std::mt19937& rng) {
     Buffer bo = device.create_buffer(static_cast<VkDeviceSize>(n) * D * sizeof(float),
                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     const PushAttention push{n, n_head, D};
-    device.dispatch(kernel, {&bq, &bk, &bv, &bo}, &push, sizeof(push), n, n_head);
+    device.dispatch(kernel, {&bq, &bk, &bv, &bo}, &push, sizeof(push), (n + 7) / 8, n_head);
     const std::vector<float> got = download(bo, static_cast<size_t>(n) * D);
     bool ok = true;
     for (uint32_t t = 0; t < n; ++t) {
@@ -376,16 +425,38 @@ bool test_attention(Device& device, std::mt19937& rng) {
     return ok;
 }
 
+
+bool test_attention_large(Device& device, std::mt19937& rng) {
+    const uint32_t n = 3969, n_head = 16, HD = 72, D = n_head * HD;   // big1024's real attention shape
+    const std::vector<float> q = random_floats(rng, static_cast<size_t>(n) * D);
+    const std::vector<float> k = random_floats(rng, static_cast<size_t>(n) * D);
+    const std::vector<float> v = random_floats(rng, static_cast<size_t>(n) * D);
+    Kernel kernel = device.create_kernel(vision_attention_spv, sizeof(vision_attention_spv) / sizeof(uint32_t), 4,
+                                         sizeof(PushAttention));
+    Buffer bq = upload(device, q.data(), q.size() * sizeof(float));
+    Buffer bk = upload(device, k.data(), k.size() * sizeof(float));
+    Buffer bv = upload(device, v.data(), v.size() * sizeof(float));
+    Buffer bo = device.create_buffer(static_cast<VkDeviceSize>(n) * D * sizeof(float),
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+    const PushAttention push{n, n_head, D};
+    device.dispatch(kernel, {&bq, &bk, &bv, &bo}, &push, sizeof(push), (n + 7) / 8, n_head);
+    const std::vector<float> got = download(bo, static_cast<size_t>(n) * D);
+    bool finite = true;
+    for (const float x : got) finite = finite && std::isfinite(x);
+    std::printf("large attention: %u patches x %u heads %s\n", n, n_head, finite ? "ok" : "FAILED");
+    return finite;
+}
+
 bool test_activation(Device& device, std::mt19937& rng) {
     const uint32_t n = 17;
     const std::vector<float> gate = random_floats(rng, n), up = random_floats(rng, n);
-    Kernel kernel = device.create_kernel(geglu_mul_spv, sizeof(geglu_mul_spv) / sizeof(uint32_t), 3,
+    Kernel kernel = device.create_kernel(vision_geglu_mul_spv, sizeof(vision_geglu_mul_spv) / sizeof(uint32_t), 3,
                                          sizeof(PushGelu));
     Buffer bg = upload(device, gate.data(), gate.size() * sizeof(float));
     Buffer bu = upload(device, up.data(), up.size() * sizeof(float));
     Buffer bo = device.create_buffer(static_cast<VkDeviceSize>(n) * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                      false);
-    const PushGelu push{n};
+    const PushGelu push{n, 0};
     device.dispatch(kernel, {&bg, &bu, &bo}, &push, sizeof(push), (n + 255) / 256);
     const std::vector<float> got = download(bo, n);
     bool ok = true;
@@ -439,8 +510,8 @@ bool test_pool_projection(Device& device, std::mt19937& rng) {
     Buffer bones = upload(device, ones.data(), ones.size() * sizeof(float));
     Buffer bnorm = device.create_buffer(static_cast<VkDeviceSize>(rows) * D * sizeof(float),
                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
-    Kernel rms = device.create_kernel(rms_norm_spv, sizeof(rms_norm_spv) / sizeof(uint32_t), 3, sizeof(PushRms));
-    const PushRms rms_push{D, 1e-6f, 1.0f};
+    Kernel rms = device.create_kernel(vision_rms_norm_spv, sizeof(vision_rms_norm_spv) / sizeof(uint32_t), 3, sizeof(PushRms));
+    const PushRms rms_push{0, D, 1e-6f, 1.0f};
     device.dispatch(rms, {&bp, &bones, &bnorm}, &rms_push, sizeof(rms_push), rows);
     const std::vector<float> normed = download(bnorm, static_cast<size_t>(rows) * D);
     for (uint32_t m = 0; m < rows; ++m) {
@@ -503,11 +574,14 @@ int main() {
     std::mt19937 rng(20261130);
     bool ok = true;
     ok = test_gemm_bf16(*device, rng) && ok;
+    ok = test_gemm_bf16_large(*device, rng) && ok;
     ok = test_patch_conv(*device, rng) && ok;
     ok = test_positions(*device, rng) && ok;
     ok = test_rms(*device, rng) && ok;
+    ok = test_rms_large(*device, rng) && ok;
     ok = test_rope(*device, rng) && ok;
     ok = test_attention(*device, rng) && ok;
+    ok = test_attention_large(*device, rng) && ok;
     ok = test_activation(*device, rng) && ok;
     ok = test_pool_projection(*device, rng) && ok;
     std::printf("%s\n", ok ? "PASSED" : "FAILED");
