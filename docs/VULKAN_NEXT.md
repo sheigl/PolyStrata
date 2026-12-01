@@ -1290,7 +1290,8 @@ all give the same 8 ids. `engine/vulkan/tools/serve_check.py` (ctest #19) covers
 STOP/cancel, QUIT and the reset; `terminal/tests/terminal/test_engine_serve_vulkan.py` covers the server's
 StrataEngine plus the stub death-before-READY/restart and skips without the Terminal's serve dependencies. `--serve`
 is raw completions and refuses `--chat`/`--interactive`/`--spec`; `GENI`/`BGEN`/`PP`/`RESUME` are not implemented;
-the Windows STOP poll is documented. Steps 2-5 remain. Details: VULKAN.md, "W9 step 1: the resident --serve protocol".
+the Windows STOP poll is documented. Steps 2, 3 and 5 are implemented; see their statuses below. Details: VULKAN.md,
+"W9 step 1: the resident --serve protocol".
 
 ### Step 2: an isolated setup path, following the SYCL pattern
 
@@ -1325,7 +1326,7 @@ alternative backend out of setup's CUDA/HIP code and replaces only the device-de
   `FAMILIES["gemma4"]["engine"] == "poly"` (`terminal/setup.py:1164-1210` and the dispatch at `:13452-13480`)
   would build strata-poly instead, and would drag Vulkan into `test_family_parsers.py`'s exact parser matrix.
 
-**Status (2026-11-30): the setup path is implemented; the Terminal matrix (step 3) and the package (step 5) are not.**
+**Status (2026-11-30): the setup path, the Terminal matrix (step 3) and the package (step 5) are implemented.**
 `--backend vulkan` is explicit opt-in only: terminal/setup.py accepts the choice and dispatches before its family and
 parser paths to engine/vulkan/setup_vulkan.py, which lists the devices with the runner's new `--probe`, refuses a
 a platform other than Linux x86_64, a non-Gemma 4 model, a missing Hugging Face tokenizer folder, or a CPU/arithmetic-less/small
@@ -1334,9 +1335,10 @@ a Vulkan-native run config (`--device`, `--ctx`, no HIP flags, no "gpu" key). EN
 "vulkan" so the 0.2.16 layout migration stops moving the new engine subproject. Tests: test_setup_vulkan 17 (no
 GPU/network; 18), test_setup_sycl 25 (1 skip; the backend-choice assertion updated), test_setup_choices 65,
 test_setup_amd 77 and test_setup_golden 4 (the golden JSON unchanged); a real --check with the HauhauCS GGUF printed
-the plan and wrote nothing (without a built engine it does not show the card; --probe needs the runner). The four Terminal tests that still assert Vulkan is unknown belong to step 3/4's deliberate
-update. The server end-to-end is not run here (jinja2 and the Hugging Face tokenizer files are absent); the config's
-fields are unit-tested. Details: VULKAN.md, "W9 step 2: the explicit Vulkan setup path".
+the plan and wrote nothing (without a built engine it does not show the card; --probe needs the runner). The four
+Terminal tests that asserted Vulkan was unknown were updated in step 3's deliberate change. The server end-to-end is
+not run here (jinja2 and the Hugging Face tokenizer files are absent); the config's fields are unit-tested. Details:
+VULKAN.md, "W9 step 2: the explicit Vulkan setup path".
 
 ### Step 3: the Terminal and the component system
 
@@ -1356,7 +1358,8 @@ Required edits, with the places that currently reject an unknown backend:
   `--version`), and `serve/telemetry.py:1417-1445` (there is no Vulkan GPU reader, so card monitoring needs one or
   must be documented as absent).
 
-**Status (2026-11-30): step 3's Terminal matrix and detection are implemented; step 5 (the package) remains.**
+**Status (2026-11-30): step 3's Terminal matrix and detection are implemented; step 5 (the package) is implemented
+too (its status is in the Step 5 section).**
 `targets.BACKEND_MATRIX` lists `vulkan` on `linux-x86_64` only: the setup path is Linux x86_64 only, the
 engine's Windows build is not committed or tested, and macOS is the Metal path. It is explicit opt-in: the automatic
 detection probes and sysfs still return only cuda/hip/sycl (on this box the automatic answer is `hip` via sysfs), and
@@ -1413,6 +1416,22 @@ installation path selects Vulkan without the user asking for it.
 **Effort/risk.** Medium to large, mostly Python plumbing and tests, with the protocol mode being the only C++ work.
 The risk is **unbounded auto-selection** (quietly changing what an unsupported machine installs) and the
 cross-vendor policy, both of which need deliberate decisions rather than defaults.
+
+**Status (2026-11-30): implemented.** `tools/packaging/build_vulkan_linux.sh` builds `engine/vulkan` (tests off, the
+box's CMake generator), reads `--version`, stages the runner, `BUILD.json` (`source` the recipe, backend `vulkan`,
+archs `["vulkan-compute"]`, platform `linux-x86_64`, build id `<commit>-vulkan`) and the MIT `LICENSE`, and calls
+`package_engine.py` with backend `vulkan`, entrypoint `strata_vulkan_gemma4_run`, arch `vulkan-compute` and platform
+`linux-x86_64`; then `package_engine.py --verify`, `binary_deps.py` and `env -i ... --version`. The real local package
+has four files, 797,910 installed bytes and a 304,738-byte `tar.gz`; no shader file ships (compiled in) and no loader
+or driver is bundled. `min_driver` is `{}` and `min_runtime` is unset: no minimum driver/loader version is enforced or
+measured, and an older Control refuses the unknown `vulkan` backend by itself. `feed_tool.py pack-engine` produced the
+entry for the archive; its size, SHA-256, `manifest_sha256`, `installed_bytes` and every extracted file matched, and
+`terminal/tests/terminal/test_vulkan_package.py` (13 run: 12 pass, 1 skip without jinja2; the entrypoint check uses the documented protocol stub, and the real-binary package is the manual recipe run above) pins explicit selection only, Linux
+x86_64 only, the `vulkan-compute` tag shared with the setup, the manifest/archive hashes, a dependency-free package,
+and a packaged stub's `READY`/`GEN`/`T`/`DONE`/`QUIT`. The package is local and unsigned; nothing is published, so
+`test_release_matrix.py` is unchanged (14 tests). The engine ctest is 19/19 (17 passed, 2 skipped without
+`STRATA_VK_DRAFT`) and the golden check is 4/4 MATCH; the setup and Terminal suites pass. Details: VULKAN.md, "W9 step
+5: the engine package".
 
 ---
 

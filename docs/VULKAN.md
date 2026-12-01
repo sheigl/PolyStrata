@@ -1106,7 +1106,7 @@ batched verify should stay off.
 ### W9 step 1: the resident `--serve` protocol
 
 W9's prerequisite is the resident protocol the server already speaks to an engine started as `[exe, "--serve", ...]`
-(`terminal/serve/server.py:944-947`), not the setup or Terminal plumbing (Steps 2-5, not in this tree). This step adds
+(`terminal/serve/server.py:944-947`), not the setup or Terminal plumbing (steps 2, 3 and 5, added later). This step adds
 `--version` and `--serve` to the Vulkan runner and the protocol tests; the one-shot CLI is unchanged.
 
 **The protocol.** stdout carries only these lines; every diagnostic and the model-load banner stay on stderr.
@@ -1158,8 +1158,8 @@ Terminal suite's test, not a backend-selection change.
 **Limits.** One request at a time; raw completions (the server sends ids; no chat template in the engine); speculation
 is refused with `--serve` (the one-shot `--spec` is unchanged); `GENI`/images, `BGEN`/batch, `PP` and `RESUME` are
 not implemented; the STOP poll is POSIX (Windows documented above); the DONE has only the first six fields (no
-drafted/looked-up/reused counts this engine cannot truthfully provide). Steps 2-5 (setup, the Vulkan run config, the
-Terminal's backend matrix, the package) are not started.
+drafted/looked-up/reused counts this engine cannot truthfully provide). Steps 2, 3 and 5 (setup, the Vulkan run config,
+the Terminal's backend matrix and the package) are implemented; see the later W9 sections.
 
 ### W9 step 2: the explicit Vulkan setup path
 
@@ -1218,12 +1218,61 @@ folder printed the Gemma 4 model, the tokenizer, the engine path and the config 
 Without a built `engine/build-vulkan` the `--check` plan does not show a selected card: the probe needs the runner, so
 build first and then `--check`, or run the engine's `--probe` directly.
 
-**Not in this step.** Step 3 (the Terminal backend matrix), step 5 (the package) and the server end-to-end run (the
-Terminal serve dependencies, jinja2, and the Hugging Face tokenizer files are not present on this box; the config's
-fields are unit-tested). The four Terminal tests that still assert Vulkan is unknown are Step 3/4's deliberate update,
-not this setup path's; they are unchanged and pass against the untouched matrix. The Vulkan engine build through the
-setup path is asserted by the unit test (the CMake call); the engine itself was built by the normal CMake command and
-its `--probe` run on the card.
+**Not in this step.** Step 3 (the Terminal backend matrix) and step 5 (the package) are implemented separately; see
+below. The server end-to-end run is not made here (the Terminal serve dependencies, jinja2, and the Hugging Face
+tokenizer files are not present on this box; the config's fields are unit-tested). The four Terminal tests that
+asserted Vulkan was unknown were updated in step 3's deliberate change. The Vulkan engine build through the setup path
+is asserted by the unit test (the CMake call); the engine itself was built by the normal CMake command and its
+`--probe` run on the card.
+
+### W9 step 5: the engine package
+
+`tools/packaging/build_vulkan_linux.sh` makes a local, unsigned Vulkan package. It builds `engine/vulkan` with
+`-DSTRATA_VULKAN_BUILD_TESTS=OFF` and the box's CMake generator, reads the runner's `--version`, stages
+`strata_vulkan_gemma4_run`, a `BUILD.json` and the MIT `LICENSE`, and calls `tools/packaging/package_engine.py` with
+backend `vulkan`, platform `linux-x86_64`, entrypoint `strata_vulkan_gemma4_run`, build id `<commit>-vulkan` and the
+arch tag `vulkan-compute`. It then runs `package_engine.py --verify`, `tools/packaging/binary_deps.py` and
+`env -i ... --version`. It uploads and signs nothing; `tools/packaging/feed_tool.py pack-engine` turns the folder into
+the feed archive and entry when a release needs it.
+
+**Contents.** Four files: `strata_vulkan_gemma4_run` (795,648 bytes on this box), `engine-component.json`,
+`BUILD.json` and `LICENSE`; 797,910 bytes installed and a 304,738-byte `tar.gz` from the local run. No shader file
+ships: `CMakeLists.txt:29-47` compiles each shader into a header at build time. Nothing bundles `libvulkan.so.1` or a
+driver; both are the PC's own, and `binary_deps.py` reports every imported library as bundled or belonging to the OS /
+GPU driver.
+
+**The arch tag.** `vulkan-compute`, the same constant as `engine/vulkan/setup_vulkan.py:ARCH_TAG`. The shaders are
+SPIR-V for Vulkan 1.1 (`glslc --target-env=vulkan1.1`), not code for one card, so a generic tag describes the package;
+a card name such as `polaris` would claim more than the binary knows. The setup path and the package share the tag, and
+the package test pins that.
+
+**The manifest and the entry.** `engine-component.json` is schema 2: version `0.1.66`, platform `linux-x86_64`, backend
+`vulkan`, entrypoint `strata_vulkan_gemma4_run`, archs `["vulkan-compute"]`, an empty `min_driver`, no `min_runtime`,
+build id `4326ce1ea742-vulkan`, and every file's SHA-256 and size. `min_driver` is empty because no minimum driver or
+loader version is enforced or measured. `min_runtime` is unset because the package does not claim a Control version;
+an older Control refuses the unknown `vulkan` backend by itself. The feed entry from `feed_tool.py pack-engine` carries
+the same fields plus `format` `tar.gz`, `url` `engine/strata-engine-0.1.66-linux-x86_64-vulkan.tar.gz`, the archive's
+size and SHA-256, the manifest's SHA-256 and `installed_bytes`. Its notes say the loader and driver are the PC's and
+that the build ran on RADV with an RX 580.
+
+**Verification (2026-11-30).** The recipe completed on a fresh build (`BUILD` and `OUT` under `/tmp`): `package_engine.py
+--verify` ok, `binary_deps.py` clean, `env -i ... --version` printed `0.1.66`, and `env -i ... --probe` listed the RADV
+POLARIS10 and llvmpipe devices. `feed_tool.py pack-engine` produced the archive and its entry; the round trip matched
+the archive's size and SHA-256, the manifest's SHA-256, `installed_bytes`, all three manifest files' hashes and sizes,
+and the archive's member modes (the entrypoint is 0755). The package test
+`terminal/tests/terminal/test_vulkan_package.py` runs 13 tests, 12 passing and 1 skipped when jinja2 is absent (the optional `StrataEngine` arm; the package's entrypoint check uses the documented protocol stub, while the real-binary package is the manual recipe run above): Vulkan is selected only
+for an explicit request and never by detection, only `linux-x86_64` is committed, the arch tag is non-empty and shared
+with the setup, a package's manifest and archive hashes match, and its entrypoint starts and answers
+`READY`/`GEN`/`T`/`DONE`/`QUIT`. The engine ctest is 19/19 (17 passed; 2 skipped without `STRATA_VK_DRAFT`) and the
+golden check is 4/4 MATCH. The setup tests (Vulkan 18, SYCL 25 with 1 skip, choices 65, AMD 77, golden 4) and the
+Terminal package and selection tests (package 12 pass + 1 skip, SYCL package 9, release matrix 14, engine component 44,
+backend choice 10, update feed 34, tuning components 48) pass. `test_release_matrix.py` is unchanged (14 tests): no
+Vulkan package is published, so the release matrix does not claim one.
+
+**Limits.** The package is local and unsigned; signing and publishing are release steps. The package test's start uses a
+stub that speaks the protocol, not the model; the real runner's `--serve` was checked in step 1. The optional
+`StrataEngine` arm of the package test skips without the Terminal's serve dependencies (jinja2 is absent here). A
+minimum Vulkan driver version is not measured, so none is claimed.
 
 ### Polaris and subnormals
 
@@ -1269,8 +1318,9 @@ process: any single per-layer cache arena larger than N MiB fails as if the driv
 - **One GGUF file.** A sharded model is not read.
 - **The expert cache needs free VRAM.** Its budget is computed at load; it does not move or shrink later if another
   process takes memory.
-- **The model is not wired in.** Setup, the server and the Terminal do not know this backend; there is no
-  `--backend vulkan`, no card check and no model-registry entry.
+- **The model is wired in only by an explicit opt-in.** `./setup.sh --backend vulkan` builds the runner, checks the
+  card with the runner's `--probe` and writes the run config; the Terminal's matrix knows `vulkan` on `linux-x86_64`,
+  and no automatic path chooses it. There is no model-registry entry: the local GGUF is passed with `--model`.
 - **Inkling 2's runner is the first path, not the fastest.** It has no expert cache and no golden text file, and its
   context is capped by the file's 1,024-position window.
 
@@ -1288,10 +1338,12 @@ process: any single per-layer cache arena larger than N MiB fails as if the driv
    dependency, and a second queue
    alone would only hide the ~0.2 ms a layer of expert matvecs, so the next lever is the miss rate and bytes (cache
    size or format), not overlap.
-5. **Wiring, once the runner is settled**: `--backend vulkan` in setup, `vulkaninfo` in the card check, a run config,
-   a model-registry line, and an engine package only after that.
+5. **The remaining wiring**: a model-registry entry (the setup path takes a local GGUF with `--model`) and a Vulkan
+   card reader for the Monitor (`serve/telemetry.py` has no Vulkan reader, so card monitoring is absent for it). The
+   setup path, the Terminal matrix and the engine package are implemented (W9 steps 2, 3 and 5).
 
-Until step 5 nothing changes for an install: the folder is not part of the root engine build.
+An install still does not get the Vulkan engine: no package is published, and `engine/vulkan` is not part of the root
+engine build. `./setup.sh --backend vulkan` builds it from source.
 
 **[VULKAN_NEXT.md](VULKAN_NEXT.md) is the full implementation handover for everything on this list** and for the
 other deferred items (fp16 KV, overlap, the draft head, chat templates, sharded files, several cards, vision and the
