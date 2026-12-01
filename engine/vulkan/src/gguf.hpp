@@ -107,6 +107,8 @@ public:
     bool meta_i32(const std::string& key, int32_t& out) const;
     float meta_f32(const std::string& key, float fallback = 0.0f) const;
     const std::vector<uint64_t>& meta_array(const std::string& key) const;
+    // A float-array metadata value (the vision tower's image mean/std), or an empty vector.
+    const std::vector<float>& meta_f32_array(const std::string& key) const;
     // A string-array metadata value (the tokenizer's vocabulary and merges), or an empty vector.
     const std::vector<std::string>& meta_strings(const std::string& key) const;
     // A string metadata value (the tokenizer's kind), or an empty string.
@@ -142,6 +144,7 @@ private:
     std::unordered_map<std::string, uint32_t> types_;
     std::unordered_map<std::string, float> floats_;
     std::unordered_map<std::string, std::vector<uint64_t>> arrays_;
+    std::unordered_map<std::string, std::vector<float>> float_arrays_;
     std::unordered_map<std::string, std::vector<std::string>> string_arrays_;
     std::unordered_map<std::string, std::string> strings_;
     static const std::vector<uint64_t> kNoArray;

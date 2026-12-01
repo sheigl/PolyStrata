@@ -1195,6 +1195,10 @@ If you want output that matches llama.cpp, use tanh-GELU and `PAD_NONE`. If you 
 existing helper, use quick-GELU and its pad-ceil behaviour. State the choice in the docs and generate every golden
 file with that same version.
 
+**This implementation's choice (W8 milestone 1): llama.cpp's version — tanh-GELU and `PAD_NONE`.** Every
+preprocessing test and every later W8 golden uses it; the quick-GELU/PAD_CEIL helper is not the oracle and no version
+is mixed in.
+
 Also note `docs/BACKENDS.md`'s claim that `strata-vision` is llama.cpp image code is **stale**: the helper has
 contained no llama.cpp/mtmd/ggml code since 0.2.16 (`terminal/tools/vision/strata_vision.cpp:1-8`).
 
@@ -1218,9 +1222,9 @@ Missing, in dependency order:
    and cannot be reused as-is.
 4. **Pool + `sqrt(1152)` + standardize + final RMS + projection** — new small kernels; the CUDA reference fuses the
    pool/standardize/norm at `own/vit_gpu.cu:863-882`.
-5. **Image preprocessing** — decode, `smart_resize` to multiples of 48 with area bounds, bicubic resize, planar CHW
-   floats. Portable starting point: `terminal/tools/vision/own/image_prep.cpp` and the stb_image copy at
-   `engine/third_party/stb/stb_image.h`.
+5. **Image preprocessing** — **implemented in milestone 1** (`engine/vulkan/src/gemma4_vision.cpp`): decode,
+   `smart_resize` to multiples of 48 with the 70..1120 row bounds, PAD_NONE bicubic resize, planar CHW floats. The
+   loader and tests are in the status below; the encoder is still missing.
 6. **Text-model integration**, the part most likely to be forgotten:
    - `Gemma4Model::forward` currently takes only a token id and always runs the token embedding
      (`gemma4_model.cpp:1219-1235`). It needs a **raw-embedding input** path. Image rows are copied **verbatim** —
@@ -1266,6 +1270,26 @@ attention work buffers for the largest image you intend to allow and enforce a r
 **Effort/risk.** Large. The encoder is architecturally simpler than the text model (no MoE, no tokenizer, no sampler,
 no tied 262K head), but the batched-GEMM and attention machinery plus the text-side mask work make this the biggest
 item on the list. Do not publish an accuracy claim without running the SVE comparison on the named images.
+
+**Status (2026-11-30): milestone 1 implemented; the encoder, kernels and text integration are not.** The new
+`engine/vulkan/src/gemma4_vision.{hpp,cpp}` loads the real 356-tensor mmproj (190 BF16, 166 F32), checks the 13
+tensors of each of the 27 blocks and the five globals against the file's BF16/F32 types and exact shapes, and reports
+1,194,805,440 weight bytes (1.1127 GiB). It refuses a missing tensor, a wrong type, a wrong shape, an architecture
+other than `clip`, a projector other than `gemma4v`, and a head/patch/pool/projection configuration this build does
+not implement. The image path is `PAD_NONE`: smart_resize to multiples of 48 with the 70..1120 row limits, bicubic
+(Pillow-compatible) resize straight to that target, then planar CHW `2*((byte/255 - mean)/std) - 1` (the file's 0/1
+mean/std makes this `2*(byte/255) - 1`), rows `M = (W/48)*(H/48)`, `nx=M`, `ny=1`. The fixtures prepare as
+shapes 640x400 -> 624x384, 104 rows; code4217 800x450 -> 816x432, 153 rows; big1024 1024x1024 -> 1008x1008, 441 rows;
+the CHW buffers are bit-identical to the independent mtmd/Pillow reference (Pillow 12.2 BICUBIC also exact). A
+4000x4000 image is downscaled to 1584x1584 (1089 rows), and a 100000x1 image is refused because its best 48-grid
+target is 507984x48 = 10583 rows, outside the cap. `strata_vulkan_gemma4_vision_test` (real file, fixtures; skip 77
+without `STRATA_VK_MMPROJ`) and `strata_vulkan_gemma4_vision_loader_test` (synthetic missing/wrong-type/architecture/
+projector refusals) are in ctest; with both environment variables ctest is 21/21 (19 passed, 2 skipped without
+`STRATA_VK_DRAFT`) and the four text goldens are 4/4 MATCH. The loader allocates nothing: the 1.1127 GiB weights and
+the later encoder's work
+buffers must be allocated before the text model's expert-cache budget is computed, which this milestone does not
+change. No encoder block, attention kernel, patch/pool/projection kernel, text-side mask or SVE accuracy claim is in
+this milestone. Details: VULKAN.md, "Vision (W8, milestone 1)".
 
 
 ## W9 — Setup, the server and the Terminal

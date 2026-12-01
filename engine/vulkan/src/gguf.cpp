@@ -396,6 +396,13 @@ void File::parse() {
                     values[static_cast<size_t>(j)] = kv_scalar_size(element_type) == 1 ? reader.u8() : reader.u32();
                 }
                 arrays_[key] = std::move(values);
+            } else if (element_type == 6 && count <= 4096) {   // float32: the vision tower's image mean/std
+                std::vector<float> values(static_cast<size_t>(count));
+                for (uint64_t j = 0; j < count; ++j) {
+                    const uint32_t bits = reader.u32();
+                    std::memcpy(&values[static_cast<size_t>(j)], &bits, sizeof(float));
+                }
+                float_arrays_[key] = std::move(values);
             } else {
                 const uint64_t size = kv_scalar_size(element_type);
                 if (size == 0) {
@@ -657,6 +664,12 @@ bool File::meta_i32(const std::string& key, int32_t& out) const {
 float File::meta_f32(const std::string& key, float fallback) const {
     const auto it = floats_.find(key);
     return it == floats_.end() ? fallback : it->second;
+}
+
+const std::vector<float>& File::meta_f32_array(const std::string& key) const {
+    static const std::vector<float> empty;
+    const auto it = float_arrays_.find(key);
+    return it == float_arrays_.end() ? empty : it->second;
 }
 
 const std::vector<std::string>& File::meta_strings(const std::string& key) const {

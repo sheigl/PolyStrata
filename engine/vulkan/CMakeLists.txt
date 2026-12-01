@@ -55,8 +55,10 @@ target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Gemma 4's model module: the weights, the buffers and the one-token graph, over the shaders above.  It is its own
 # library because it compiles the generated shader headers in, the way the runners do.
-add_library(strata_vulkan_gemma4 STATIC src/gemma4_model.cpp src/gemma4_draft.cpp ${STRATA_VK_SHADER_FILES})
-target_include_directories(strata_vulkan_gemma4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+add_library(strata_vulkan_gemma4 STATIC src/gemma4_model.cpp src/gemma4_draft.cpp src/gemma4_vision.cpp
+    ${STRATA_VK_SHADER_FILES})
+target_include_directories(strata_vulkan_gemma4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/shaders
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/stb)
 target_link_libraries(strata_vulkan_gemma4 PUBLIC strata_vulkan)
 
 # The runner: a prompt in, text out (one token at a time; the graph is the same one the tests check).
@@ -139,6 +141,21 @@ if(STRATA_VULKAN_BUILD_TESTS)
   target_link_libraries(strata_vulkan_gemma4_chat_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_gemma4_chat_test COMMAND strata_vulkan_gemma4_chat_test)
   set_tests_properties(strata_vulkan_gemma4_chat_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # W8 milestone 1: the Gemma 4 mmproj loader and PAD_NONE/bicubic image preparation against an independent reference.
+  # The real 356-tensor file comes from STRATA_VK_MMPROJ; without it or the three fixtures the test skips with 77.
+  # The loader-refusal test is synthetic and needs no model file, so it always runs.
+  add_executable(strata_vulkan_gemma4_vision_test tests/gemma4_vision_test.cpp)
+  target_compile_definitions(strata_vulkan_gemma4_vision_test PRIVATE
+      STRATA_VK_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(strata_vulkan_gemma4_vision_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_gemma4_vision_test COMMAND strata_vulkan_gemma4_vision_test)
+  set_tests_properties(strata_vulkan_gemma4_vision_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  add_executable(strata_vulkan_gemma4_vision_loader_test tests/gemma4_vision_loader_test.cpp)
+  target_link_libraries(strata_vulkan_gemma4_vision_loader_test PRIVATE strata_vulkan_gemma4)
+  add_test(NAME strata_vulkan_gemma4_vision_loader_test COMMAND strata_vulkan_gemma4_vision_loader_test)
+  set_tests_properties(strata_vulkan_gemma4_vision_loader_test PROPERTIES TIMEOUT 300)
 
   # W4a: the Q4_0 matvec (matvec_q4_0.comp) against a host dequantizer written from the format's formula, over a
   # synthetic sweep and the real draft tensors, and the gemma4-assistant draft loader (src/gemma4_draft.cpp) against

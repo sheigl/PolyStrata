@@ -1146,6 +1146,59 @@ W6; it was not rerun, both to keep the card under the 7.5 GB guidance and becaus
 extra-shard override rule llama.cpp allows for a PLE-only table is not implemented: every tensor name must appear in
 exactly one shard. `split.tensors.count` is required. No memory mapping; the existing ranged reads are used.
 
+### Vision (W8, milestone 1): the mmproj loader and image preparation
+
+This milestone is the mmproj loader and the image path only. The 27-block encoder, its attention kernels, the
+patch/pool/projection kernels and the text-side image integration are later milestones; no accuracy claim is made
+here.
+
+**The reference choice is fixed: llama.cpp's version — tanh-GELU and PAD_NONE.** `geglu_mul.comp` already computes
+tanh-GELU, and PAD_NONE resizes straight to the smart_resize target with no aspect-preserving canvas. The quick-GELU /
+PAD_CEIL convention of the existing `terminal/tools/vision/own` helper is not the oracle, and the two versions are
+never mixed.
+
+**The loader.** `src/gemma4_vision.{hpp,cpp}` reads the file's metadata and validates it: architecture `clip`,
+projector `gemma4v`, embedding 1152, feed-forward 4304, 27 blocks, 16 heads of 72, patch 16, 3x3 pool, projection
+2816, eps ~1e-6, 70..1120 rows, and image mean/std 0/1. It then requires the 13 tensors of every block (four 1152
+norms, two 72-wide q/k norms, six 1152x1152 BF16 projections, gate/up 1152x4304, down 4304x1152) and the five
+globals (patch 16x16x3x1152 F32, position 1152x10240x2 F32, std bias/scale 1152 F32, input projection 1152x2816
+BF16), with the file's BF16/F32 types and exact shapes. Missing or wrong tensors are refused with the name, type and
+shape. The real file has **356 tensors (190 BF16, 166 F32)** and its tensor data is **1,194,805,440 bytes (1.1127
+GiB)**; the loader only reads the metadata/table, not the weights.
+
+**The picture path.** Decode with stb_image to RGB8; smart_resize with align 48, minimum 70 and maximum 1120 rows
+(min/max pixels = rows * 48^2); PAD_NONE bicubic resize (Pillow-compatible fixed point); planar CHW float
+`2*((byte/255 - mean)/std) - 1`, which with this file's 0/1 mean/std is `2*(byte/255) - 1`. A prepared image has
+`M = (W/48)*(H/48)` rows, reported as the one-line SVE convention `nx = M, ny = 1`; a target outside 70..1120 rows is
+refused with the target and row count.
+
+**Evidence (2026-11-30).** `strata_vulkan_gemma4_vision_test` loads the real mmproj and runs the fixtures. The CHW
+buffers are compared bit-for-bit with an independent reference port of mtmd's Pillow-compatible resize, and Pillow
+12.2's BICUBIC was also checked bit-for-bit on the fixtures:
+
+| image | source | target | rows | CHW floats | result |
+| --- | --- | --- | ---: | ---: | --- |
+| `shapes.png` | 640x400 | 624x384 | 104 | 718,848 | identical |
+| `code4217.png` | 800x450 | 816x432 | 153 | 1,057,536 | identical |
+| `big1024.png` | 1024x1024 | 1008x1008 | 441 | 3,048,192 | identical |
+
+Generated flat colours, tiny 1x1/7x5/48x48, odd 1000x1, 1x1000, 333x777 and 2000x300 aspect ratios also match the
+reference; a 4000x4000 image is downscaled to 1584x1584 (1089 rows), and a 100000x1 image is refused because the
+best 48-grid target is 507984x48 = 10583 rows, outside the 1120-row cap. The loader-refusal test writes synthetic
+mmproj headers and gets exact refusals for a missing tensor, a wrong type, a wrong architecture and a wrong projector.
+`ctest` with `STRATA_VK_MODEL` and `STRATA_VK_MMPROJ` is 21/21 (19 passed, 2 skipped without
+`STRATA_VK_DRAFT`; batch 347.55 s, text golden 113.36 s, serve 59.58 s); without the mmproj the real vision test skips
+77 and the synthetic loader test still passes. The four text goldens are unchanged (4/4 MATCH).
+
+**Memory planning.** The encoder's weights are 1.1127 GiB for this file. The later encoder must allocate those weights
+and its work buffers **before** `Gemma4Model` computes the expert-cache budget; this milestone allocates nothing and
+does not change the text model's budget or its four goldens. The 1120-row cap bounds the largest work set; the exact
+work-buffer size will be recorded with the encoder.
+
+**Limits.** No patch embedding, position lookup, 27-block graph, vision RoPE, attention, pool/standardize/projection,
+SVE output, text-side image mask or image-token integration is implemented. No encoder accuracy is claimed. Vision is
+not on by default; the text-only paths are untouched.
+
 ### W9 step 1: the resident `--serve` protocol
 
 W9's prerequisite is the resident protocol the server already speaks to an engine started as `[exe, "--serve", ...]`
@@ -1349,8 +1402,9 @@ process: any single per-layer cache arena larger than N MiB fails as if the driv
   chunk below 32 rows (and every decode token) takes the one-token attention path, and the blocked attention reads a
   chunk's window once per 8-token block (a 32-row chunk's attention costs 4.10 ms a position against 1.43 at 256
   rows). Only each chunk's last position's logits are downloaded.
-- **No MTP draft head, no vision, no chat template.** The runner is a raw completion: it does not apply a chat
-  template and does not read the file's draft head. Prompts are text, not images.
+- **No vision in the runner yet.** W8 milestone 1 loads the mmproj and prepares pictures, but the 27-block encoder and
+  the text-side image path are later milestones; prompts are text. (The MTP draft head and chat templates are
+  implemented in W4 and W5.)
 - **fp32 KV by default, fp32 activations.** The reference quantizes activations to Q8_1 and this port does not; the KV
   cache can be fp32 (default) or opt-in fp16 (`--kv fp16`), chosen at load for the whole run. This is the deliberate
   difference explained above.

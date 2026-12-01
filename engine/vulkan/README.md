@@ -23,6 +23,7 @@ cmake --build build-vulkan -j
 ./build-vulkan/strata_vulkan_kernels_test          # checks, then the benchmark
 ./build-vulkan/strata_vulkan_kernels_test --no-bench
 ./build-vulkan/strata_vulkan_gguf_test             # the GGUF reader, no model needed
+./build-vulkan/strata_vulkan_gemma4_vision_loader_test  # the mmproj loader's refusals, synthetic
 ctest --test-dir build-vulkan --output-on-failure  # see Tests below
 ```
 
@@ -56,10 +57,15 @@ when it is installed.
 ## Tests
 
 `ctest` runs the kernel, reader, loop-plan, attention, sampler, expert-cache, scale, transfer and Gemma 4 kernel,
-attention and tokenizer tests. The Gemma 4 tokenizer test and the golden check need `STRATA_VK_MODEL`; without it
-they return 77 and ctest reports them as skipped. The tests that need the card also return 77 when there is no Vulkan
-compute device. The golden check is the slow one: **about two minutes** on the RX 580, because it generates four
-short texts one token at a time and compares every byte.
+attention and tokenizer tests, plus the W8 milestone-1 mmproj loader/image test. The Gemma 4 tokenizer test and the
+golden check need `STRATA_VK_MODEL`; the real vision test needs `STRATA_VK_MMPROJ` and the three checked-in pictures;
+without those they return 77 and ctest reports them as skipped. The loader-refusal test is synthetic and always runs.
+The tests that need the card return 77 when there is no Vulkan compute device. The golden check is the slow one:
+**about two minutes** on the RX 580, because it generates four short texts one token at a time and compares every byte.
+
+```sh
+STRATA_VK_MMPROJ=/path/mmproj.gguf ./build-vulkan/strata_vulkan_gemma4_vision_test
+```
 
 Tests that need a real file and are run by hand:
 
