@@ -2,8 +2,9 @@
 //
 // It reads the metadata this port needs and the table of tensors, and hands out a tensor's bytes on request.  It
 // is deliberately independent of ggml: the Vulkan build needs no llama.cpp checkout, and the file's own blocks
-// (Q4_K, Q8_0, F32, ...) are what the shaders decode.  Sharded files and memory mapping come with the model
-// loader; this reads one file and one range at a time.
+// (Q4_K, Q8_0, F32, ...) are what the shaders decode.  A llama-gguf-split set is presented as one File: the first
+// shard's metadata is the model's, find() searches every shard's table, and read() goes to the file that owns the
+// tensor.  Memory mapping is not done; one range is read at a time.
 #pragma once
 
 #include <cstddef>
@@ -67,13 +68,15 @@ struct Tensor {
     std::string name;
     Type type = Type::F32;
     std::vector<uint64_t> dims;   // ne[0] first, as the file stores them
-    uint64_t offset = 0;          // from the start of the data section
+    uint64_t offset = 0;          // from the start of that shard's data section
     uint64_t bytes = 0;           // 0 when the type is unknown to this reader
+    uint32_t shard = 0;           // the file of a split set that holds this tensor (0: the first, or a single file)
 };
 
 class File {
 public:
-    // Throws std::runtime_error with the reason on a bad file.
+    // Throws std::runtime_error with the reason on a bad file or an incomplete/inconsistent llama-gguf-split set.
+    // A split set is opened by its first shard, `...-00001-of-0000N.gguf`; the other shards are found by that name.
     static std::unique_ptr<File> open(const std::string& path);
     ~File();
     File(const File&) = delete;
@@ -90,6 +93,7 @@ public:
     uint64_t data_offset() const { return data_offset_; }
     uint64_t tensor_count() const { return tensors_.size(); }
     uint64_t kv_count() const { return kv_count_; }
+    uint64_t shard_count() const { return shards_.size(); }
 
     const std::vector<Tensor>& tensors() const { return tensors_; }
     const Tensor* find(const std::string& name) const;
@@ -97,6 +101,10 @@ public:
     // Scalar metadata by key.  `meta_array` returns an integer or boolean array (the model's window pattern, its
     // per-layer head counts); an absent key gives the fallback or an empty vector.
     uint64_t meta_u64(const std::string& key, uint64_t fallback = 0) const;
+    // A split key's own type: uint16 for split.no/split.count and int32 for split.tensors.count.  False when the key
+    // is absent or stored as another type; a file that merely borrows the names is refused by the shard loader.
+    bool meta_u16(const std::string& key, uint16_t& out) const;
+    bool meta_i32(const std::string& key, int32_t& out) const;
     float meta_f32(const std::string& key, float fallback = 0.0f) const;
     const std::vector<uint64_t>& meta_array(const std::string& key) const;
     // A string-array metadata value (the tokenizer's vocabulary and merges), or an empty vector.
@@ -108,8 +116,15 @@ public:
     std::vector<uint8_t> read(const Tensor& tensor, uint64_t offset = 0, uint64_t bytes = 0) const;
 
 private:
+    struct ShardInfo {
+        std::string path;
+        uint64_t data_offset = 0;
+    };
+
     File() = default;
+    static std::unique_ptr<File> open_one(const std::string& path);
     void parse();
+    void load_shards(const std::string& first_path, const std::string& prefix, uint32_t count);
 
     std::string path_;
     uint64_t size_ = 0;
@@ -121,8 +136,10 @@ private:
     uint64_t data_offset_ = 0;
     uint64_t kv_count_ = 0;
     std::vector<Tensor> tensors_;
+    std::vector<ShardInfo> shards_;
     std::unordered_map<std::string, size_t> by_name_;
     std::unordered_map<std::string, uint64_t> ints_;
+    std::unordered_map<std::string, uint32_t> types_;
     std::unordered_map<std::string, float> floats_;
     std::unordered_map<std::string, std::vector<uint64_t>> arrays_;
     std::unordered_map<std::string, std::vector<std::string>> string_arrays_;

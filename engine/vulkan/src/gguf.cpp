@@ -123,6 +123,67 @@ uint64_t dims_product(const std::vector<uint64_t>& dims) {
     return n;
 }
 
+// llama-gguf-split writes `<prefix>-00001-of-00002.gguf` ... `<prefix>-00002-of-00002.gguf` (llama.cpp's
+// llama_split_path).  `split.no` is the 0-based number inside the file, `split.count` the shard count, and
+// `split.tensors.count` the total number of tensors of the original model (llama-arch.cpp).  The first shard carries
+// the model's metadata; the others carry only the three split keys.
+struct ShardName {
+    std::string prefix;   // the file name without "-NNNNN-of-NNNNN.gguf"
+    uint32_t index = 0;   // 1-based, as the name says; split.no is index - 1
+    uint32_t count = 0;
+};
+
+bool all_digits(const std::string& text) {
+    return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+uint32_t number_in(const std::string& digits) {
+    uint32_t value = 0;
+    for (char c : digits) {
+        value = value * 10 + static_cast<uint32_t>(c - '0');
+    }
+    return value;
+}
+
+bool parse_shard_name(const std::string& path, ShardName& out) {
+    const std::string name = std::filesystem::path(path).filename().string();
+    const std::string suffix = ".gguf";
+    if (name.size() < 20 || name.size() <= suffix.size() ||
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+    const std::string stem = name.substr(0, name.size() - suffix.size());
+    const std::string marker = "-of-";
+    const size_t of = stem.rfind(marker);
+    if (of == std::string::npos || of < 6 || of + marker.size() + 5 != stem.size()) {
+        return false;
+    }
+    if (stem[of - 6] != '-') {
+        return false;
+    }
+    const std::string index = stem.substr(of - 5, 5);
+    const std::string count = stem.substr(of + marker.size(), 5);
+    if (!all_digits(index) || !all_digits(count)) {
+        return false;
+    }
+    const uint32_t i = number_in(index);
+    const uint32_t n = number_in(count);
+    if (i == 0 || n == 0 || i > n) {
+        return false;
+    }
+    out.prefix = stem.substr(0, of - 6);
+    out.index = i;
+    out.count = n;
+    return true;
+}
+
+std::string shard_path(const std::string& first_path, const std::string& prefix, uint32_t index, uint32_t count) {
+    char suffix[40];
+    std::snprintf(suffix, sizeof(suffix), "-%05u-of-%05u.gguf", static_cast<unsigned>(index),
+                  static_cast<unsigned>(count));
+    return (std::filesystem::path(first_path).parent_path() / (prefix + suffix)).string();
+}
+
 }  // namespace
 
 const char* type_name(Type type) {
@@ -240,7 +301,7 @@ uint64_t type_size(Type type, uint64_t elements) {
     return elements / values * bytes;
 }
 
-std::unique_ptr<File> File::open(const std::string& path) {
+std::unique_ptr<File> File::open_one(const std::string& path) {
     auto file = std::unique_ptr<File>(new File());
     file->path_ = path;
     std::error_code error;
@@ -249,6 +310,33 @@ std::unique_ptr<File> File::open(const std::string& path) {
         throw std::runtime_error("cannot stat " + path + ": " + error.message());
     }
     file->parse();
+    return file;
+}
+
+std::unique_ptr<File> File::open(const std::string& path) {
+    ShardName name;
+    const bool shard_name = parse_shard_name(path, name);
+    auto file = open_one(path);
+    uint16_t declared_count = 0;
+    const uint64_t declared = file->meta_u16("split.count", declared_count) ? declared_count : 0;
+    if ((!shard_name || name.count == 1) && declared > 1) {
+        throw std::runtime_error(path + " declares split.count " + std::to_string(declared) +
+                                 " but its name is not a llama-gguf-split shard; open the first shard "
+                                 "...-00001-of-0000N.gguf or merge the set");
+    }
+    if (!shard_name || name.count == 1) {
+        return file;
+    }
+    if (name.index != 1) {
+        throw std::runtime_error(path + " is shard " + std::to_string(name.index) + " of " +
+                                 std::to_string(name.count) + "; open the first shard " +
+                                 shard_path(path, name.prefix, 1, name.count));
+    }
+    if (name.count > 65535) {
+        throw std::runtime_error(path + " names " + std::to_string(name.count) +
+                                 " shards; split.count is a uint16, so this cannot be a llama-gguf-split set");
+    }
+    file->load_shards(path, name.prefix, name.count);
     return file;
 }
 
@@ -279,6 +367,7 @@ void File::parse() {
     for (uint64_t i = 0; i < kv_count_; ++i) {
         const std::string key = reader.str();
         const uint32_t type = reader.u32();
+        types_[key] = type;
         if (dump_meta) {
             std::fprintf(stderr, "%s type %u\n", key.c_str(), type);
         }
@@ -392,12 +481,144 @@ void File::parse() {
         throw std::runtime_error("GGUF data section starts past the end of the file");
     }
     for (const Tensor& tensor : tensors_) {
+        if (tensor.offset % alignment_ != 0) {
+            throw std::runtime_error("GGUF tensor " + tensor.name + " starts at byte " + std::to_string(tensor.offset) +
+                                     ", which is not a multiple of the file's alignment " + std::to_string(alignment_));
+        }
         if (tensor.bytes == 0) {
             continue;  // a type this reader does not know; read() refuses it
         }
         if (tensor.offset > size_ - data_offset_ || tensor.bytes > size_ - data_offset_ - tensor.offset) {
             throw std::runtime_error("GGUF tensor " + tensor.name + " runs past the end of the file");
         }
+    }
+    shards_.clear();
+    shards_.push_back({path_, data_offset_});
+}
+
+void File::load_shards(const std::string& first_path, const std::string& prefix, uint32_t count) {
+    uint16_t declared_count = 0;
+    if (!meta_u16("split.count", declared_count)) {
+        throw std::runtime_error("the first shard " + first_path + " has no uint16 split.count (expected " +
+                                 std::to_string(count) + ")");
+    }
+    if (declared_count != count) {
+        throw std::runtime_error("the first shard " + first_path + " declares split.count " +
+                                 std::to_string(declared_count) + " but its name says " + std::to_string(count));
+    }
+    uint16_t first_no = 0;
+    if (!meta_u16("split.no", first_no)) {
+        throw std::runtime_error("the first shard " + first_path + " has no uint16 split.no (expected 0)");
+    }
+    if (first_no != 0) {
+        throw std::runtime_error("the first shard " + first_path + " has split.no " + std::to_string(first_no) +
+                                 " (expected 0)");
+    }
+    int32_t declared_t = 0;
+    if (!meta_i32("split.tensors.count", declared_t)) {
+        throw std::runtime_error("the first shard " + first_path +
+                                 " has no int32 split.tensors.count, so the set's tensor count cannot be checked");
+    }
+    if (declared_t < 0) {
+        throw std::runtime_error("the first shard " + first_path + " declares a negative split.tensors.count " +
+                                 std::to_string(declared_t));
+    }
+    const uint64_t declared_tensors = static_cast<uint64_t>(declared_t);
+    if (declared_tensors > 10'000'000) {
+        throw std::runtime_error("the first shard " + first_path + " declares an implausible split.tensors.count " +
+                                 std::to_string(declared_tensors));
+    }
+    for (uint32_t i = 1; i < count; ++i) {
+        const std::string path = shard_path(first_path, prefix, i + 1, count);
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error)) {
+            throw std::runtime_error("the shard set " + first_path + " is incomplete: shard " +
+                                     std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") is missing" + (error ? " (" + error.message() + ")" : ""));
+        }
+        std::unique_ptr<File> shard;
+        try {
+            shard = open_one(path);
+        } catch (const std::exception& exc) {
+            throw std::runtime_error("the shard set " + first_path + " has an unreadable shard " +
+                                     std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path + "): " +
+                                     exc.what());
+        }
+        uint16_t no = 0;
+        if (!shard->meta_u16("split.no", no)) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has no uint16 split.no (expected " + std::to_string(i) + ")");
+        }
+        if (no != i) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has split.no " + std::to_string(no) + ", expected " + std::to_string(i));
+        }
+        uint16_t shard_count = 0;
+        if (!shard->meta_u16("split.count", shard_count)) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has no uint16 split.count (expected " + std::to_string(count) + ")");
+        }
+        if (shard_count != count) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has split.count " + std::to_string(shard_count) + ", expected " +
+                                     std::to_string(count));
+        }
+        int32_t shard_t = 0;
+        if (!shard->meta_i32("split.tensors.count", shard_t)) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has no int32 split.tensors.count (the first shard declares " +
+                                     std::to_string(declared_tensors) + ")");
+        }
+        if (shard_t < 0) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") declares a negative split.tensors.count " + std::to_string(shard_t));
+        }
+        const uint64_t shard_tensors = static_cast<uint64_t>(shard_t);
+        if (shard_tensors != declared_tensors) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") declares split.tensors.count " + std::to_string(shard_tensors) +
+                                     ", the first shard declares " + std::to_string(declared_tensors));
+        }
+        if (!shard->architecture_.empty() && shard->architecture_ != architecture_) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") is for architecture " + shard->architecture_ + ", the first shard is for " +
+                                     architecture_);
+        }
+        if (shard->block_count_ != 0 && shard->block_count_ != block_count_) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has block_count " + std::to_string(shard->block_count_) +
+                                     ", the first shard has " + std::to_string(block_count_));
+        }
+        if (shard->embedding_length_ != 0 && shard->embedding_length_ != embedding_length_) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has embedding_length " + std::to_string(shard->embedding_length_) +
+                                     ", the first shard has " + std::to_string(embedding_length_));
+        }
+        if (shard->context_length_ != 0 && shard->context_length_ != context_length_) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has context_length " + std::to_string(shard->context_length_) +
+                                     ", the first shard has " + std::to_string(context_length_));
+        }
+        const uint64_t shard_alignment = shard->meta_u64("general.alignment", 0);
+        if (shard_alignment != 0 && shard->alignment_ != alignment_) {
+            throw std::runtime_error("shard " + std::to_string(i + 1) + " of " + std::to_string(count) + " (" + path +
+                                     ") has alignment " + std::to_string(shard->alignment_) +
+                                     ", the first shard has " + std::to_string(alignment_));
+        }
+        for (Tensor tensor : shard->tensors_) {
+            tensor.shard = i;
+            if (!by_name_.emplace(tensor.name, tensors_.size()).second) {
+                throw std::runtime_error("the shard set " + first_path + " repeats tensor " + tensor.name + " in shard " +
+                                         std::to_string(i + 1) + "; GGUF splits by tensor, so every tensor must appear "
+                                         "in exactly one file");
+            }
+            tensors_.push_back(std::move(tensor));
+        }
+        shards_.push_back({path, shard->data_offset_});
+    }
+    if (tensors_.size() != declared_tensors) {
+        throw std::runtime_error("the shard set " + first_path + " declares " + std::to_string(declared_tensors) +
+                                 " tensors but its files hold " + std::to_string(tensors_.size()));
     }
 }
 
@@ -411,6 +632,26 @@ const std::vector<uint64_t> File::kNoArray;
 uint64_t File::meta_u64(const std::string& key, uint64_t fallback) const {
     const auto it = ints_.find(key);
     return it == ints_.end() ? fallback : it->second;
+}
+
+bool File::meta_u16(const std::string& key, uint16_t& out) const {
+    const auto value = ints_.find(key);
+    const auto type = types_.find(key);
+    if (value == ints_.end() || type == types_.end() || type->second != 2 || value->second > 0xFFFF) {
+        return false;
+    }
+    out = static_cast<uint16_t>(value->second);
+    return true;
+}
+
+bool File::meta_i32(const std::string& key, int32_t& out) const {
+    const auto value = ints_.find(key);
+    const auto type = types_.find(key);
+    if (value == ints_.end() || type == types_.end() || type->second != 5) {
+        return false;
+    }
+    out = static_cast<int32_t>(static_cast<uint32_t>(value->second));
+    return true;
 }
 
 float File::meta_f32(const std::string& key, float fallback) const {
@@ -449,11 +690,16 @@ std::vector<uint8_t> File::read(const Tensor& tensor, uint64_t offset, uint64_t 
     if (offset > tensor.bytes || bytes > tensor.bytes - offset) {
         throw std::runtime_error("read of " + tensor.name + " is past its end");
     }
-    std::ifstream in(path_, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("cannot open " + path_);
+    if (tensor.shard >= shards_.size()) {
+        throw std::runtime_error("tensor " + tensor.name + " names shard " + std::to_string(tensor.shard) +
+                                 ", but this file set has " + std::to_string(shards_.size()));
     }
-    const uint64_t at = data_offset_ + tensor.offset + offset;
+    const ShardInfo& shard = shards_[tensor.shard];
+    std::ifstream in(shard.path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("cannot open " + shard.path);
+    }
+    const uint64_t at = shard.data_offset + tensor.offset + offset;
     in.seekg(static_cast<std::streamoff>(at));
     std::vector<uint8_t> out(static_cast<size_t>(bytes));
     in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));

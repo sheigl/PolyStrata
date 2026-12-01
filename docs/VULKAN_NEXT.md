@@ -1059,8 +1059,9 @@ through `find(name)` and `read(tensor, offset, bytes)`, so the split can be hidd
 
 **Design.**
 - Add `gguf::ShardSet` (or a `FileSet`) that opens `model-00001-of-0000N.gguf` … `model-0000N-of-0000N.gguf`,
-  validates the split metadata (`split.count`, `split.id` — **read the actual keys from a real sharded file rather
-  than assuming these names**) and that every shard has the same architecture and compatible geometry.
+  validates the split metadata and that every shard has the same architecture and compatible geometry. The actual keys
+  are `split.no` (uint16), `split.count` (uint16) and `split.tensors.count` (int32, the total, not the shard's), read
+  from a real llama-gguf-split file; only the first shard carries the model's metadata.
 - Present a single `find(name)`: search each shard's table. Present a single `read`: delegate to the shard that owns
   the tensor. GGUF splits **by tensor**, so no tensor straddles two files — verify that from the shard metadata and
   refuse anything else loudly.
@@ -1077,6 +1078,22 @@ count. Keep the 17 GB shards out of the repository.
 inconsistent shard; `ctest` green; the protected-path diff still empty.
 
 **Effort/risk.** Small to medium, low risk. This is mostly plumbing and error messages.
+
+**Status (2026-11-30): implemented.** `gguf::File::open` detects a first shard by the 5-digit
+`-NNNNN-of-NNNNN.gguf` name, parses every shard, and merges the tensor tables behind the existing `find`/`read`
+(`Tensor.shard` selects the file `read` opens); `Gemma4Model`, the tokenizer and the expert preload are unchanged.
+Each shard's `split.no`/`split.count` are checked as uint16 and `split.tensors.count` as int32, against the name, the
+first shard and the merged tensor count; duplicate names, a missing shard, a straddling tensor, and any declared
+architecture/geometry/alignment mismatch are refused with the shard, file and key named. A real split of the 16 GB
+Gemma 4 file (`llama-gguf-split --split --split-max-tensors 330`, two shards, 330 + 328 = 658 tensors, kept outside
+the repository) gives 4/4 golden MATCH both sharded and unsharded; the capital case's text (30 B) and ids (104 B) are
+byte-identical by `cmp`, and an expert tensor from shard 2 reads and passes its matvec on the RX 580 (worst relative
+error 2.97e-07). A second split into three shards (`--split-max-tensors 220`: 220 + 220 + 218) is also 4/4 with
+byte-identical capital text/ids. `tests/gguf_test.cpp` covers the synthetic normal set and every refusal, printing
+each refusal message; `ctest` with `STRATA_VK_MODEL` is 19/19 (17 passed, 2 skipped) including the batch and serve
+checks. Setting `STRATA_VK_DRAFT` makes the draft and batch tests exceed CTest's 600 s timeout on this box (no
+assertion failure); the batch passes without the draft. Only the llama-gguf-split naming is accepted, opened by its
+first shard; the PLE-only extra-shard override is not implemented. Details: VULKAN.md, "Sharded GGUF (W6)".
 
 ## W7 — More than one GPU
 
@@ -1448,8 +1465,8 @@ and a packaged stub's `READY`/`GEN`/`T`/`DONE`/`QUIT`. The package is local and 
    settled.
 5. **W9 (setup, server, Terminal)** when the engine is worth installing. It is mostly plumbing, but it is the step
    that makes this a supported backend rather than an experiment, and it has its own test conventions.
-6. **W6 (sharded GGUF)**, **W7 (multi-GPU)** and **W8 (vision)** as needs arise. W6 is easy and unblocks other
-   model releases; W7 needs a second card; W8 is a substantial second model in its own right.
+6. **W6 (sharded GGUF)** is implemented (its status is above); **W7 (multi-GPU)** and **W8 (vision)** remain as
+   needs arise. W7 needs a second card; W8 is a substantial second model in its own right.
 
 Two rules for the whole sequence: keep the default path byte-identical, and never record a number you did not
 measure on the named hardware.

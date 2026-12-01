@@ -4,11 +4,13 @@
 // tensor infos, the aligned data offset, a whole tensor, and a byte range inside one.  No model file is needed.
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,10 @@ public:
         }
     }
     uint64_t pos() { return static_cast<uint64_t>(out_.tellp()); }
+    void u16(uint16_t v) {
+        const uint8_t b[2] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8)};
+        out_.write(reinterpret_cast<const char*>(b), sizeof(b));
+    }
     void u32(uint32_t v) {
         const uint8_t b[4] = {static_cast<uint8_t>(v), static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v >> 16),
                               static_cast<uint8_t>(v >> 24)};
@@ -57,6 +63,271 @@ bool check(bool ok, const char* what) {
     if (!ok) {
         std::fprintf(stderr, "FAILED: %s\n", what);
     }
+    return ok;
+}
+
+struct TensorSpec {
+    std::string name;
+    Type type = Type::F32;
+    std::vector<uint64_t> dims;
+    uint64_t offset = 0;
+};
+
+struct ShardSpec {
+    uint32_t no = 0;
+    uint32_t count = 2;
+    int32_t total_tensors = 2;
+    bool model_metadata = false;
+    std::string architecture = "testarch";
+    uint32_t block_count = 1;
+    uint32_t embedding_length = 8;
+    uint32_t alignment = 32;
+    uint32_t count_type = 2;    // split.count's GGUF type: 2 is uint16; 4 makes a deliberately wrong-typed set
+    TensorSpec tensor;
+    std::vector<uint8_t> data;
+    uint64_t write_bytes = 0;   // 0: all of data; less writes a short data section
+};
+
+std::filesystem::path shard_file(const std::filesystem::path& dir, const std::string& prefix, uint32_t index,
+                                 uint32_t count) {
+    char name[80];
+    std::snprintf(name, sizeof(name), "%s-%05u-of-%05u.gguf", prefix.c_str(), static_cast<unsigned>(index),
+                  static_cast<unsigned>(count));
+    return dir / name;
+}
+
+ShardSpec shard(uint32_t no, bool model_metadata, TensorSpec tensor, std::vector<uint8_t> data) {
+    ShardSpec spec;
+    spec.no = no;
+    spec.model_metadata = model_metadata;
+    spec.tensor = std::move(tensor);
+    spec.data = std::move(data);
+    return spec;
+}
+
+// One shard as llama-gguf-split writes it: the model's metadata only in the first, the three split keys in each, and
+// the shard's own tensor table and data section.
+void write_shard(const std::filesystem::path& path, const ShardSpec& spec) {
+    const uint64_t kv_count = 3 + (spec.model_metadata ? 4 : 0);
+    Writer w(path);
+    w.bytes("GGUF", 4);
+    w.u32(3);
+    w.u64(1);   // one tensor in this shard
+    w.u64(kv_count);
+    if (spec.model_metadata) {
+        w.str("general.architecture");
+        w.u32(8);   // string
+        w.str(spec.architecture);
+        w.str("testarch.block_count");
+        w.u32(4);   // uint32
+        w.u32(spec.block_count);
+        w.str("testarch.embedding_length");
+        w.u32(4);
+        w.u32(spec.embedding_length);
+        w.str("general.alignment");
+        w.u32(4);
+        w.u32(spec.alignment);
+    }
+    w.str("split.no");
+    w.u32(2);   // uint16
+    w.u16(static_cast<uint16_t>(spec.no));
+    w.str("split.count");
+    w.u32(spec.count_type);
+    if (spec.count_type == 2) {
+        w.u16(static_cast<uint16_t>(spec.count));
+    } else {
+        w.u32(spec.count);
+    }
+    w.str("split.tensors.count");
+    w.u32(5);   // int32
+    w.u32(static_cast<uint32_t>(spec.total_tensors));
+    w.str(spec.tensor.name);
+    w.u32(static_cast<uint32_t>(spec.tensor.dims.size()));
+    for (const uint64_t d : spec.tensor.dims) {
+        w.u64(d);
+    }
+    w.u32(static_cast<uint32_t>(spec.tensor.type));
+    w.u64(spec.tensor.offset);
+    w.pad_to(spec.alignment);
+    const uint64_t bytes =
+        spec.write_bytes == 0 ? spec.data.size() : std::min<uint64_t>(spec.write_bytes, spec.data.size());
+    w.bytes(spec.data.data(), static_cast<size_t>(bytes));
+    w.flush();
+}
+
+bool refused(const std::function<void()>& action, const std::string& needle, const char* what) {
+    try {
+        action();
+    } catch (const std::exception& e) {
+        const std::string message = e.what();
+        if (message.find(needle) != std::string::npos) {
+            std::printf("refused: %s: %s\n", what, message.c_str());
+            return true;
+        }
+        std::fprintf(stderr, "FAILED: %s (message: %s)\n", what, message.c_str());
+        return false;
+    }
+    std::fprintf(stderr, "FAILED: %s (no error)\n", what);
+    return false;
+}
+
+bool test_shards(const std::filesystem::path& dir) {
+    const auto root = dir / "shards";
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::filesystem::create_directories(root, error);
+    bool ok = true;
+
+    std::vector<uint8_t> f32(32);
+    for (size_t i = 0; i < f32.size(); ++i) {
+        f32[i] = static_cast<uint8_t>(i * 3 + 1);
+    }
+    std::vector<uint8_t> q8(34);
+    for (size_t i = 0; i < q8.size(); ++i) {
+        q8[i] = static_cast<uint8_t>(255 - i * 5);
+    }
+    const TensorSpec t_f32{"t.first", Type::F32, {8}, 0};
+    const TensorSpec t_q8{"t.second", Type::Q8_0, {32}, 0};
+
+    // A normal two-shard set: the model metadata and the tokenizer would live only in shard 1.
+    {
+        write_shard(shard_file(root, "good", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "good", 2, 2), shard(1, false, t_q8, q8));
+        try {
+            const std::unique_ptr<File> set = File::open(shard_file(root, "good", 1, 2).string());
+            ok = check(set->shard_count() == 2, "two shards") && ok;
+            ok = check(set->architecture() == "testarch", "the set's metadata comes from the first shard") && ok;
+            ok = check(set->tensor_count() == 2, "the set merges both tensor tables") && ok;
+            const auto* a = set->find("t.first");
+            const auto* b = set->find("t.second");
+            ok = check(a != nullptr && b != nullptr, "both tensors are found") && ok;
+            if (a != nullptr && b != nullptr) {
+                ok = check(a->shard == 0 && b->shard == 1, "find records the owning shard") && ok;
+                ok = check(set->read(*a) == f32, "the first shard's tensor reads") && ok;
+                ok = check(set->read(*b) == q8, "the second shard's tensor reads") && ok;
+                const auto range = set->read(*b, 4, 6);
+                ok = check(range.size() == 6 && std::memcmp(range.data(), q8.data() + 4, 6) == 0,
+                           "a range of the second shard's tensor reads") &&
+                     ok;
+                std::printf("normal: %llu shards, %llu tensors, find/read/range ok\n",
+                            static_cast<unsigned long long>(set->shard_count()),
+                            static_cast<unsigned long long>(set->tensor_count()));
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FAILED: a two-shard set opens (%s)\n", e.what());
+            ok = false;
+        }
+    }
+
+    // A shard that is not there.
+    {
+        write_shard(shard_file(root, "missing", 1, 2), shard(0, true, t_f32, f32));
+        ok = refused([&] { (void)File::open(shard_file(root, "missing", 1, 2).string()); }, "incomplete",
+                     "a missing shard is refused") &&
+             ok;
+    }
+
+    // GGUF splits by tensor: a name may appear in exactly one file.
+    {
+        write_shard(shard_file(root, "duplicate", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "duplicate", 2, 2), shard(1, false, t_f32, f32));
+        ok = refused([&] { (void)File::open(shard_file(root, "duplicate", 1, 2).string()); }, "repeats tensor",
+                     "a duplicate tensor is refused") &&
+             ok;
+    }
+
+    // A bad shard count and a bad shard number.
+    {
+        ShardSpec second = shard(1, false, t_q8, q8);
+        second.count = 3;
+        write_shard(shard_file(root, "badcount", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "badcount", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "badcount", 1, 2).string()); }, "split.count",
+                     "a bad split count is refused") &&
+             ok;
+    }
+    {
+        write_shard(shard_file(root, "badid", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "badid", 2, 2), shard(0, false, t_q8, q8));   // split.no 0, not 1
+        ok = refused([&] { (void)File::open(shard_file(root, "badid", 1, 2).string()); }, "split.no",
+                     "a bad split number is refused") &&
+             ok;
+    }
+    {
+        ShardSpec second = shard(1, false, t_q8, q8);
+        second.count_type = 4;   // uint32, where llama-gguf-split writes uint16
+        write_shard(shard_file(root, "badtype", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "badtype", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "badtype", 1, 2).string()); }, "uint16 split.count",
+                     "a wrongly typed split count is refused") &&
+             ok;
+    }
+
+    // A tensor whose bytes would run past its shard: a tensor may never straddle two files.
+    {
+        ShardSpec second = shard(1, false, t_q8, q8);
+        second.write_bytes = 10;
+        write_shard(shard_file(root, "straddle", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "straddle", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "straddle", 1, 2).string()); }, "runs past the end",
+                     "a tensor that straddles a shard is refused") &&
+             ok;
+    }
+
+    // A shard from another architecture, another geometry or another alignment.
+    {
+        ShardSpec second = shard(1, true, t_q8, q8);
+        second.architecture = "otherarch";
+        write_shard(shard_file(root, "arch", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "arch", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "arch", 1, 2).string()); }, "architecture",
+                     "a different architecture is refused") &&
+             ok;
+    }
+    {
+        ShardSpec second = shard(1, true, t_q8, q8);
+        second.block_count = 99;
+        write_shard(shard_file(root, "geometry", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "geometry", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "geometry", 1, 2).string()); }, "block_count",
+                     "a different geometry is refused") &&
+             ok;
+    }
+    {
+        ShardSpec second = shard(1, true, t_q8, q8);
+        second.alignment = 64;   // its data starts at 64, the first shard's at 32
+        write_shard(shard_file(root, "alignment", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "alignment", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "alignment", 1, 2).string()); }, "alignment",
+                     "a different alignment is refused") &&
+             ok;
+    }
+
+    // A wrong total tensor count, a set opened by a non-first shard, and a split-declaring file with no shard name.
+    {
+        ShardSpec second = shard(1, false, t_q8, q8);
+        second.total_tensors = 3;
+        write_shard(shard_file(root, "total", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "total", 2, 2), second);
+        ok = refused([&] { (void)File::open(shard_file(root, "total", 1, 2).string()); }, "split.tensors.count",
+                     "a wrong tensor count is refused") &&
+             ok;
+    }
+    {
+        write_shard(shard_file(root, "notfirst", 1, 2), shard(0, true, t_f32, f32));
+        write_shard(shard_file(root, "notfirst", 2, 2), shard(1, false, t_q8, q8));
+        ok = refused([&] { (void)File::open(shard_file(root, "notfirst", 2, 2).string()); }, "open the first shard",
+                     "a non-first shard is refused") &&
+             ok;
+    }
+    {
+        write_shard(root / "plain.gguf", shard(0, true, t_f32, f32));
+        ok = refused([&] { (void)File::open((root / "plain.gguf").string()); }, "not a llama-gguf-split shard",
+                     "a split-declaring file without a shard name is refused") &&
+             ok;
+    }
+
+    std::filesystem::remove_all(root, error);
     return ok;
 }
 
@@ -193,6 +464,8 @@ int main() {
         threw = true;
     }
     ok = check(threw, "truncated header refused") && ok;
+
+    ok = test_shards(dir) && ok;
 
     std::printf("%s\n", ok ? "PASSED" : "FAILED");
     std::filesystem::remove(path, error);

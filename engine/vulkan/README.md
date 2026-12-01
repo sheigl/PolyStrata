@@ -36,6 +36,10 @@ ctest --test-dir build-vulkan --output-on-failure  # see Tests below
 ./build-vulkan/strata_vulkan_gemma4_run --model GEMMA4.gguf \
     --prompt "The capital of France is" -n 16 --temp 0 --ignore-eos --stats
 
+# The same model as a llama-gguf-split set: open the first shard
+./build-vulkan/strata_vulkan_gemma4_run --model GEMMA4-00001-of-00002.gguf \
+    --prompt "The capital of France is" -n 16 --temp 0 --ignore-eos
+
 # The same greedy text the golden files hold
 python3 engine/vulkan/tools/golden_check.py --model GEMMA4.gguf --llama-bin /path/to/llama.cpp/build/bin
 ```
@@ -88,5 +92,6 @@ in the build folder. Add one to `STRATA_VK_SHADERS` in `CMakeLists.txt`; a progr
 - `dispatch` submits and waits per kernel, which costs about as much as a small kernel. A layer's kernels go in one
   submission with `sequence_begin` / `sequence_dispatch` / `sequence_copy` / `sequence_end`; each recorded dispatch
   gets a fresh descriptor set, so one kernel can run over different buffers in the same sequence.
-- The reader in `src/gguf.*` parses one GGUF file; `strata_vulkan_gguf_test` checks it without a model. `loop.hpp`
+- The reader in `src/gguf.*` parses a GGUF file, or a llama-gguf-split set by its first shard; `strata_vulkan_gguf_test`
+  checks both (including the shard refusals) without a model. `loop.hpp`
   and `kv_cache.hpp` are Inkling's 24-as-48 plan and its 48 KV slots.

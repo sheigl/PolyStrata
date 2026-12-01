@@ -1103,6 +1103,49 @@ wrap's next-read ring rows are checked by the new `verify-ring-hash` trace, and 
 W4b's. A future step could test a larger T or a batched expert path; on this card, at T=4 and 52.1% acceptance, the
 batched verify should stay off.
 
+### Sharded GGUF (W6)
+
+The runner opens a llama-gguf-split set by its first shard: `--model model-00001-of-00002.gguf`. `gguf::File` presents
+all the shards as one file: `find(name)` searches every shard's tensor table, and `read()` goes to the shard that owns
+the tensor, so `Gemma4Model`, the tokenizer and the expert preload are unchanged.
+
+**The split metadata.** llama-gguf-split writes `split.no` (uint16, 0-based), `split.count` (uint16) and
+`split.tensors.count` (int32, the original model's total tensor count, not the shard's) into every shard. Only the
+first shard carries the model metadata (architecture, geometry, alignment, tokenizer, ...); the others carry only the
+three split keys. The reader checks the name pattern `-NNNNN-of-NNNNN.gguf`, requires the first shard (`split.no` 0),
+the typed count and id in every shard, the total tensor count against the merged table, and that no tensor name
+appears in two shards. Each shard's tensor offsets and bytes are checked against that shard's own file and alignment.
+If a non-first shard carries architecture, block count, embedding length, context length or alignment, it must match
+the first shard; llama-gguf-split's own shards carry none of those, so the first shard's metadata is the model's.
+GGUF splits by tensor: a table whose tensor would run past the end of its shard is refused, never spanned. The errors
+name the shard, the file and the key.
+
+**Evidence (2026-11-30).** The 16 GB Gemma 4 Q4_K_M file was split with `llama-gguf-split --split --split-max-tensors
+330` into two shards (330 + 328 = 658 tensors; 8.1 GiB + 7.5 GiB), and again with `--split-max-tensors 220` into three
+shards (220 + 220 + 218 = 658; 6.04 + 5.23 + 5.53 GB). Both sets are kept outside the repository under
+`/mnt/4TB/AI/models/w6-split-gemma4*/`; this box's `/tmp` has 13 GB free, less than the 16 GB model, so `/tmp` could
+not hold a full split. Both sharded sets are 4/4 MATCH (capital 30 B, unicode 44 B, code 43 B, eog_ban 19 B), the
+unsharded golden is 4/4 MATCH, and the capital case's `--dump-text` (30 bytes) and `--dump-ids` (104 bytes) are
+byte-identical to the single-file output by `cmp` for both the two- and three-shard sets. The 2- and 3-shard capital
+runs were independently re-run on an idle card at `--expert-vram-mib 4000` (well under the 7.5 GB guidance): both
+exit 0, text 30 bytes and ids 104 bytes, `cmp` identical to the single file. An earlier attempt on the shared card
+(two tenant services active) hit `VK_ERROR_DEVICE_LOST` after the prompt; the single file passed at the same time, and
+no reader error occurred. The first shard as `--model`
+reports 658 tensors and 48 metadata entries; an expert tensor from shard 2 of the two-shard set
+(`blk.29.ffn_down_exps.weight`, Q8_0 704 x 2816 x 128, expert 0) reads and its matvec passes on the RX 580 (worst
+relative error 2.97e-07). `tests/gguf_test.cpp` writes synthetic shard sets and checks a normal set (metadata from
+shard 1, find/read across both), a missing shard, a duplicate tensor, a bad count/id/type, a straddling tensor, a
+mismatched architecture/geometry/alignment, a wrong total, a non-first shard, and a split-declaring file with no shard
+name; each refusal prints its message. `ctest` with `STRATA_VK_MODEL` is 19/19 (17 passed, 2 skipped: the draft and
+spec checks without `STRATA_VK_DRAFT`; batch 312.35 s, golden 113.48 s, serve 58.10 s). Setting `STRATA_VK_DRAFT` makes
+the draft test and the batch test exceed CTest's 600 s per-test timeout on this box (601.46 s and 600.42 s, no
+assertion failure); the batch test passes in 312.35 s without the draft. The draft path is unsharded and is not part of
+W6; it was not rerun, both to keep the card under the 7.5 GB guidance and because the timeout is the test's own limit.
+
+**Limits.** Only llama-gguf-split's 5-digit `-NNNNN-of-NNNNN.gguf` naming is accepted; open the first shard. The
+extra-shard override rule llama.cpp allows for a PLE-only table is not implemented: every tensor name must appear in
+exactly one shard. `split.tensors.count` is required. No memory mapping; the existing ranged reads are used.
+
 ### W9 step 1: the resident `--serve` protocol
 
 W9's prerequisite is the resident protocol the server already speaks to an engine started as `[exe, "--serve", ...]`
@@ -1315,7 +1358,8 @@ process: any single per-layer cache arena larger than N MiB fails as if the driv
   overlaps a transfer with a dispatch, and the router's picks are read back to the host once per layer.
 - **`--ctx` stops at 8192.** The attention keeps one context of scores in shared memory; a larger context needs a
   two-pass softmax, which this build does not have. The same limit is why there is no 32K or 128K mode.
-- **One GGUF file.** A sharded model is not read.
+- **A sharded model needs llama-gguf-split's naming.** W6 reads a split set by its first shard
+  (`...-00001-of-0000N.gguf`); any other sharding layout is not read.
 - **The expert cache needs free VRAM.** Its budget is computed at load; it does not move or shrink later if another
   process takes memory.
 - **The model is wired in only by an explicit opt-in.** `./setup.sh --backend vulkan` builds the runner, checks the
@@ -1346,6 +1390,6 @@ An install still does not get the Vulkan engine: no package is published, and `e
 engine build. `./setup.sh --backend vulkan` builds it from source.
 
 **[VULKAN_NEXT.md](VULKAN_NEXT.md) is the full implementation handover for everything on this list** and for the
-other deferred items (fp16 KV, overlap, the draft head, chat templates, sharded files, several cards, vision and the
-setup wiring). It describes the present code and hardware limits in detail, gives each item a design, the files to
+other work items (fp16 KV, overlap, the draft head, chat templates, sharded files, several cards, vision and the setup
+wiring). It describes the present code and hardware limits in detail, gives each item a design, the files to
 touch and the tests that prove it, and lists the traps found while building this port. It needs no other context.

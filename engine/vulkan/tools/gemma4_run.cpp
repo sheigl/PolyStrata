@@ -598,7 +598,8 @@ int main(int argc, char** argv) {
         "          [--serve] [--version] [--probe] [--max-context N]\n"
         "          [--chat | --interactive] [--system TEXT] [--no-think]\n"
         "          [--dump-text FILE] [--dump-ids FILE] [--dump-top K] [--stats]\n"
-        "          [--dump-router FILE] [--dump-logits-bin FILE] [--force-expert LAYER:SLOT:EXPERT]\n";
+        "          [--dump-router FILE] [--dump-logits-bin FILE] [--force-expert LAYER:SLOT:EXPERT]\n"
+        "          --model is the GGUF, or the first shard ...-00001-of-0000N.gguf of a llama-gguf-split set\n";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto value = [&](const char* name) -> const char* {
