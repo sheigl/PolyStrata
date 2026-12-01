@@ -10,6 +10,7 @@
 #include "strata/gpu/runtime.hpp"
 #include "inkling2_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include <memory>
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
@@ -1009,6 +1010,78 @@ int main() {
             }
             check(worst < 5e-3, "attend_batch 128-wide head with bias", worst);
         }
+
+
+    // ---- native_mmvq over Q4_K: dequantize the super-blocks, dot with the q8_1 activations
+    {
+        const int n_in = 512, n_out = 4, ncols = 2;   // 2 super-blocks of 256
+        const int nsb = n_in / 256;
+        std::vector<uint8_t> w((size_t) n_out * nsb * 144);
+        std::mt19937 wl_rng(99);
+        std::uniform_int_distribution<int> byte(0, 255);
+        for (int r = 0; r < n_out; ++r)
+            for (int b = 0; b < nsb; ++b) {
+                uint8_t* blk = w.data() + ((size_t) r * nsb + b) * 144;
+                const uint16_t d = f2h(0.02f + 0.001f * (float) (byte(wl_rng) % 50));
+                const uint16_t dm = f2h(0.01f + 0.001f * (float) (byte(wl_rng) % 50));
+                std::memcpy(blk + 0, &d, 2);
+                std::memcpy(blk + 2, &dm, 2);
+                for (int i = 4; i < 144; ++i) blk[i] = (uint8_t) byte(wl_rng);
+                // keep the scale nibbles in range: scales[] are 6-bit, so clear the packing's high bits as a real
+                // block keeps them (get_scale_min_k4 reads 6 bits each)
+                for (int i = 4; i < 16; ++i) blk[i] &= 0x3F;
+            }
+        std::vector<float> x((size_t) ncols * n_in);
+        for (auto& v : x) v = ndist(rng);
+
+        std::vector<uint8_t> xq((size_t) ncols * (n_in / 32) * 36, 0);
+        std::vector<float> y((size_t) ncols * n_out, -1);
+        Dev<uint8_t> dw(w.size()), dxq(xq.size());
+        Dev<float> dx(x.size()), dy(y.size());
+        Dev<uint8_t> dqout(xq.size());
+        dw.in(w);
+        dx.in(x);
+        dqout.in(xq);
+        dy.in(y);
+        strata::kernels::native_quantize_q8_1(dx.get(), dqout.get(), n_in, ncols, nullptr);
+        dqout.out(xq);
+        std::unique_ptr<Dev<uint8_t>> dxq2 = std::make_unique<Dev<uint8_t>>(xq.size());
+        dxq2->in(xq);
+        strata::kernels::native_mmvq(12, dw.get(), dxq2->get(), dy.get(), n_in, n_out, ncols, nullptr);
+        dy.out(y);
+
+        // the host's version: dequantize both sides in double and sum
+        double worst = 0;
+        for (int c = 0; c < ncols; ++c)
+            for (int r = 0; r < n_out; ++r) {
+                double acc = 0, mag = 0;
+                for (int i = 0; i < n_in; ++i) {
+                    const uint8_t* blk = w.data() + ((size_t) r * nsb + i / 256) * 144;
+                    const double d = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+                    const double dmin = h2f((uint16_t) (blk[2] | (blk[3] << 8)));
+                    uint8_t sc, m;
+                    const int t = i % 256, j = t / 64, l = t % 32;
+                    const int is = 2 * j + (t % 64 >= 32 ? 1 : 0);
+                    const uint8_t* q4 = blk + 4;
+                    if (is < 4) {
+                        sc = q4[is] & 63;
+                        m = q4[is + 4] & 63;
+                    } else {
+                        sc = (uint8_t) ((q4[is + 4] & 0xF) | ((q4[is - 4] >> 6) << 4));
+                        m = (uint8_t) ((q4[is + 4] >> 4) | ((q4[is] >> 6) << 4));
+                    }
+                    const uint8_t* qs = blk + 16 + (size_t) j * 32;
+                    const double code = (t % 64 < 32) ? (qs[l] & 0xF) : (qs[l] >> 4);
+                    const double wv = d * sc * code - dmin * m;
+                    const uint8_t* xb = xq.data() + ((size_t) c * (n_in / 32) + i / 32) * 36;
+                    const double xv = (double) (int8_t) xb[4 + i % 32] * h2f((uint16_t) (xb[0] | (xb[1] << 8)));
+                    acc += wv * xv;
+                    mag += std::fabs(wv * xv);
+                }
+                worst = std::max(worst, std::fabs(acc - y[(size_t) c * n_out + r]) / (mag + 1e-6));
+            }
+        check(worst < 2e-5, "native_mmvq Q4_K (2 columns, 4 rows)", worst);
+    }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

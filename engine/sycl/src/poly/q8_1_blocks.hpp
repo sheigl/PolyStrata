@@ -45,6 +45,20 @@ inline uint16_t to_half(float f) {
     return (uint16_t) (sign | (uint16_t) (exp << 10) | (uint16_t) m);
 }
 
+/// half to float, the inverse of to_half().
+inline float from_half(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t expo = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (expo == 0) bits = sign;   // subnormal halves read as zero, as the attention path already treats them
+    else if (expo == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((expo + 112) << 23) | (mant << 13);
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
 /// Writes a block's (d, s) pair where Q81Block has it: the first four bytes.
 inline void put_ds(uint8_t* blk, float d, float sum) {
     const uint16_t dh = to_half(finite_half(d));

@@ -438,4 +438,26 @@ void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, boo
     });
 }
 
+
+// ---- the MoE's accumulations: acc[k] += x[k] * w[k] (up to 32 vectors), and acc[row] += b
+void add_scaled(const ScaledRows& rows, int count, int n, void* stream) {
+    if (count <= 0 || n <= 0) return;
+    if (count > 32) throw std::invalid_argument("add_scaled: up to 32 vectors");
+    sycl::queue& q = q_of(stream);
+    // one work-item a value, the vectors one after the other: two of them may share a sum, and a parallel k would
+    // race on it (the CUDA kernel's thread walks k in order for the same reason)
+    q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        for (int k = 0; k < count; ++k) rows.acc[k][i] += rows.x[k][i] * rows.w[k];
+    });
+}
+
+void add_bias(const float* b, float* acc, int n, int rows, void* stream) {
+    if (n <= 0 || rows <= 0) return;
+    sycl::queue& q = q_of(stream);
+    q.parallel_for(sycl::range<1>((size_t) rows * (size_t) n), [=](sycl::id<1> id) {
+        acc[id[0]] += b[id[0] % (size_t) n];
+    });
+}
+
 }  // namespace strata::poly

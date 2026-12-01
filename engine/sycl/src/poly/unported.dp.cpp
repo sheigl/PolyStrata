@@ -47,7 +47,6 @@ void idx_select(const float* score, int score_stride, int32_t* sel, int sel_stri
 void swiglu_clamp(const float* gate, const float* up, float* out, int n, float limit, void* stream) { unported("swiglu_clamp"); }
 void scale_expert_rows(const float* gate_up, float* out, int n, int rows, const ExpertScales* scales, void* stream) { unported("scale_expert_rows"); }
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream, const ExpertScales* scales) { unported("swiglu_clamp_rows"); }
-void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8, const ExpertScales* scales) { unported("situ_rows"); }
 void swiglu_clamp_i8_rows(const float* gate_up, void* xq, int n, int rows, float limit, void* stream, const ExpertScales* scales) { unported("swiglu_clamp_i8_rows"); }
 void geglu(const float* gate, const float* up, float* out, int n, void* stream) { unported("geglu"); }
 void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales) { unported("geglu_rows"); }
@@ -59,8 +58,6 @@ void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) { unported("bell_add"); }
 void bell_ack(ExpertBell* bell, uint32_t seq, void* stream) { unported("bell_ack"); }
 void gather_pieces(const GatherPiece* pieces, int n, void* stream) { unported("gather_pieces"); }
-void add_scaled(const ScaledRows& rows, int count, int n, void* stream) { unported("add_scaled"); }
-void add_bias(const float* b, float* acc, int n, int rows, void* stream) { unported("add_bias"); }
 void head_norm_rope(const float* x, int x_stride, const float* w, float* y, int dim, int heads, int n_rot, float theta_scale, int64_t pos, int rows, float eps, void* stream, const float* freq, const int32_t* axes, int sections, const long long* at) { unported("head_norm_rope"); }
 bool attend_seqs_plan(AttnSeqs& seqs, float* score, size_t score_floats, int chunk, int dim, int n_head, int kv_heads) { unported("attend_seqs_plan"); }
 void attend_seqs(const AttnSeqs& seqs, int dim, int n_head, int kv_heads, float scale, void* stream) { unported("attend_seqs"); }

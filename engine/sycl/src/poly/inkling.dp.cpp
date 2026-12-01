@@ -18,6 +18,7 @@
 #include "strata/poly/kernels.hpp"
 
 #include "poly/q8_1_blocks.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "poly/stream.hpp"
 #include "strata/gpu/runtime.hpp"
 
@@ -610,6 +611,35 @@ void ink_store_ring(const float* x, uint16_t* cache, int n, int64_t pos, int row
         const int64_t cell = (pos + t) % ring;
         cache[(size_t) cell * (size_t) n + i] = to_half(x[id[0]]);
     });
+}
+
+
+// ---- situ_rows: Inkling 2's activation on the experts' gate/up pairs
+//
+// situ_rows_kernel: a row holds n gate values then n up values; each is scaled by its expert's factor (situ_scales),
+// u = lb * tanh(u / lb) when lb > 0, and h = beta * tanh(g / beta) * sigmoid(g) * u.  With q8 the rows are also
+// written back to back as one vector, a multiple of 32 wide so a block never crosses a row.
+void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8,
+               const ExpertScales* scales) {
+    if (rows <= 0 || n <= 0) return;
+    if (q8 && n % 32 != 0) throw std::invalid_argument("situ_rows: quantized rows of a multiple of 32");
+    const ExpertScales sc = scales ? *scales : ExpertScales{};
+    sycl::queue& qd = q_of(stream);
+    qd.parallel_for(sycl::range<1>((size_t) rows * (size_t) n), [=](sycl::id<1> id) {
+        const size_t row = id[0] / (size_t) n, i = id[0] % (size_t) n;
+        float sg = 1.0f, su = 1.0f;
+        if (sc.gate || sc.up) {
+            const int e = sc.ids ? sc.ids[row] : sc.e[row];
+            sg = sc.gate ? sc.gate[e] : 1.0f;
+            su = sc.up ? sc.up[e] : 1.0f;
+        }
+        const float* r = gate_up + row * 2 * (size_t) n;
+        const float g = r[i] * sg;
+        float u = r[(size_t) n + i] * su;
+        if (lb > 0.0f) u = lb * sycl::tanh(u / lb);
+        out[row * (size_t) n + i] = beta * sycl::tanh(g / beta) / (1.0f + sycl::exp(-g)) * u;
+    });
+    if (q8) strata::kernels::native_quantize_q8_1(out, q8, n * rows, 1, stream);
 }
 
 }  // namespace strata::poly
