@@ -35,9 +35,6 @@ void ink_conv_mix_rows(const float* x, const float* state, const float* w, float
 void ink_conv_mix_rows(const float* x, const float* state, const float* w, float* ao, float* acc, float* keep, float a, int mode, int taps, const InkStates& states, const float* query, int n_query, float* const* out, int n_embd, int rows, const float* norm_w, float* norm_out, float eps, void* stream, void* q8, bool ffn) { unported("ink_conv_mix_rows"); }
 void ink_conv_state_update2(const float* x0, float* state0, float* snap0, int rows0, const float* x1, float* state1, float* snap1, int rows1, int channels, int taps, size_t snap_stride, unsigned snap_bits, void* stream) { unported("ink_conv_state_update2"); }
 void ink_warmup() { unported("ink_warmup"); }
-void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha, float floor, void* stream, const long long* at) { unported("ink_clip"); }
-void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream) { unported("ink_head_rms"); }
-void ink_clips(const InkClips& c, void* stream) { unported("ink_clips"); }
 void ink_qkv_rows(const InkQkv& a, const InkQkvRows& r, int rows, void* stream) { unported("ink_qkv_rows"); }
 void ink_attend_rows(const InkAttn& a, const InkAttnRows& c, void* stream) { unported("ink_attend_rows"); }
 int ink_attend_parts(int n_head, int n_kv, int dim, int window, int64_t last) { unported("ink_attend_parts"); }

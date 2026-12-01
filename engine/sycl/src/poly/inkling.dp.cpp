@@ -642,4 +642,29 @@ void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, fl
     if (q8) strata::kernels::native_quantize_q8_1(out, q8, n * rows, 1, stream);
 }
 
+
+// ---- ink_clips: the four clip / head-RMS jobs of a prompt batch, and their single-set forms
+//
+// InkClips is four of ink_clip() (rms false) or ink_head_rms() (rms true) on `rows` tokens, each job with its own
+// scale, threshold, alpha, floor, head count and optional cache - exactly what ink_qkv_win() runs for a window, so
+// each job is the same kernel call.
+void ink_clips(const InkClips& c, void* stream) {
+    if (c.kv8) throw std::invalid_argument("SYCL ink_clips: the FP8 caches");
+    if (c.rows <= 0) return;
+    for (int j = 0; j < 4; ++j) {
+        if (!c.x[j] || c.dim[j] <= 0 || c.heads[j] <= 0) continue;
+        clip_set_launch(c.x[j], c.scale[j], c.thr[j], c.alpha[j], c.floor[j], c.rms[j], c.eps, c.dim[j], c.heads[j],
+                        c.rows, c.at, c.pos, c.cache[j], c.ring, stream);
+    }
+}
+
+void ink_clip(float* x, const float* scale, float thr, int dim, int heads, int rows, int64_t pos, float alpha,
+              float floor, void* stream, const long long* at) {
+    clip_set_launch(x, scale, thr, alpha, floor, false, 0.0f, dim, heads, rows, at, pos, nullptr, 0, stream);
+}
+
+void ink_head_rms(float* x, int dim, int heads, int rows, float eps, void* stream) {
+    clip_set_launch(x, nullptr, 0.0f, 0.0f, 1.0f, true, eps, dim, heads, rows, nullptr, 0, nullptr, 0, stream);
+}
+
 }  // namespace strata::poly
