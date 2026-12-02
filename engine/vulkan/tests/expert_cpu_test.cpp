@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+using strata::vk::CpuExpertBatch;
 using strata::vk::CpuExpertPool;
 using strata::vk::CpuExpertRows;
 using strata::vk::CpuExpertType;
@@ -165,6 +166,10 @@ bool close(double got, double want, double tol = 3e-5) {
     return std::fabs(got - want) <= tol * std::max(1.0, std::fabs(want));
 }
 
+double ref_gelu(double g) {
+    return 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
+}
+
 uint16_t finite_half(std::mt19937& rng) {
     // Finite and away from the subnormal/overflow ends: exp 8..15, any sign, random mantissa.
     return static_cast<uint16_t>(((rng() & 1u) << 15) | ((8u + rng() % 8u) << 10) | (rng() & 0x3FFu));
@@ -253,6 +258,25 @@ bool check_synthetic_type(CpuExpertType type, uint32_t k, std::mt19937& rng) {
         if (!close(one, want)) {
             std::printf("FAIL dot row %d: %.9g vs double %.9g\n", r, one, want);
             ok = false;
+        }
+    }
+    // One weight row against one to four activation rows: each value is the one-row product's bits.
+    {
+        const uint32_t stride = k + 3;
+        std::vector<float> x4(static_cast<size_t>(4) * stride);
+        std::mt19937 xrng(0x51eeu + static_cast<uint32_t>(type) + k);
+        std::normal_distribution<float> xnd(0.0f, 1.0f);
+        for (auto& v : x4) v = xnd(xrng);
+        for (uint32_t nr = 1; nr <= 4; ++nr) {
+            float multi[4];
+            strata::vk::cpu_expert_dot_row(type, rows.data(), x4.data(), stride, nr, k, multi);
+            for (uint32_t r = 0; r < nr; ++r) {
+                const float one = strata::vk::cpu_expert_dot(type, rows.data(), x4.data() + r * stride, k);
+                if (std::memcmp(&one, &multi[r], sizeof(float)) != 0) {
+                    std::printf("FAIL dot row x%u row %u differs from the one-row product\n", nr, r);
+                    ok = false;
+                }
+            }
         }
     }
     return ok;
@@ -462,6 +486,79 @@ int main() {
         const float got = strata::vk::cpu_expert_dot(CpuExpertType::Q6_K, row.data(), ones.data(), 256);
         if (!close(got, 256.0)) {
             std::printf("FAIL q6_k one block: %.6g\n", got);
+            ok = false;
+        }
+    }
+
+    // The batched form: several activation rows per expert, in compact row order, with strides wider than the rows.
+    {
+        std::mt19937 batch_rng(0xba7c4u);
+        const uint32_t n_embd = 16, e_ff = 8;
+        const uint32_t x_stride = n_embd + 4, out_stride = n_embd + 4;
+        std::vector<float> gate0(e_ff * n_embd), up0(e_ff * n_embd), down0(n_embd * e_ff);
+        std::vector<float> gate1(e_ff * n_embd), up1(e_ff * n_embd), down1(n_embd * e_ff);
+        for (auto* m : {&gate0, &up0, &down0, &gate1, &up1, &down1}) {
+            for (auto& v : *m) v = static_cast<float>(static_cast<int>(batch_rng() % 201) - 100) / 50.0f;
+        }
+        std::vector<uint8_t> gu0(gate0.size() * 4 + up0.size() * 4), dn0(down0.size() * 4);
+        std::vector<uint8_t> gu1(gate1.size() * 4 + up1.size() * 4), dn1(down1.size() * 4);
+        std::memcpy(gu0.data(), gate0.data(), gate0.size() * 4);
+        std::memcpy(gu0.data() + gate0.size() * 4, up0.data(), up0.size() * 4);
+        std::memcpy(dn0.data(), down0.data(), down0.size() * 4);
+        std::memcpy(gu1.data(), gate1.data(), gate1.size() * 4);
+        std::memcpy(gu1.data() + gate1.size() * 4, up1.data(), up1.size() * 4);
+        std::memcpy(dn1.data(), down1.data(), down1.size() * 4);
+
+        const uint32_t rows = 6;
+        std::vector<float> x(rows * x_stride), out(rows * out_stride, 1234.5f);
+        for (auto& v : x) v = static_cast<float>(static_cast<int>(batch_rng() % 201) - 100) / 50.0f;
+        std::vector<CpuExpertBatch> tasks(2);
+        tasks[0].weights = {gu0.data(), dn0.data()};
+        tasks[0].x = x.data();
+        tasks[0].out = out.data();
+        tasks[0].rows = 2;
+        tasks[0].x_stride = x_stride;
+        tasks[0].out_stride = out_stride;
+        tasks[1].weights = {gu1.data(), dn1.data()};
+        tasks[1].x = x.data() + 2 * x_stride;
+        tasks[1].out = out.data() + 2 * out_stride;
+        tasks[1].rows = 4;
+        tasks[1].x_stride = x_stride;
+        tasks[1].out_stride = out_stride;
+
+        CpuExpertPool pool(4);
+        strata::vk::cpu_expert_batch(pool, CpuExpertType::F32, CpuExpertType::F32, n_embd, e_ff, tasks);
+        bool batch_ok = true;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const std::vector<float>& gate = r < 2 ? gate0 : gate1;
+            const std::vector<float>& up = r < 2 ? up0 : up1;
+            const std::vector<float>& down = r < 2 ? down0 : down1;
+            const float* xr = x.data() + r * x_stride;
+            std::vector<double> act(e_ff);
+            for (uint32_t c = 0; c < e_ff; ++c) {
+                double g = 0.0, u = 0.0;
+                for (uint32_t k = 0; k < n_embd; ++k) {
+                    g += static_cast<double>(gate[c * n_embd + k]) * xr[k];
+                    u += static_cast<double>(up[c * n_embd + k]) * xr[k];
+                }
+                act[c] = ref_gelu(g) * u;
+            }
+            for (uint32_t c = 0; c < n_embd; ++c) {
+                double want = 0.0;
+                for (uint32_t k = 0; k < e_ff; ++k) want += static_cast<double>(down[c * e_ff + k]) * act[k];
+                const float got = out[r * out_stride + c];
+                if (!close(got, want, 3e-4)) {
+                    std::printf("FAIL batch row %u value %u: %.9g vs double %.9g\n", r, c, got, want);
+                    batch_ok = false;
+                }
+            }
+            if (out[r * out_stride + n_embd] != 1234.5f) {
+                std::printf("FAIL batch row %u wrote past its row\n", r);
+                batch_ok = false;
+            }
+        }
+        if (!batch_ok) {
+            std::printf("FAIL the batched CPU expert product\n");
             ok = false;
         }
     }

@@ -551,6 +551,13 @@ struct Gemma4Model::Impl {
     std::vector<CpuExpertRows> cpu_misses;
     std::vector<uint32_t> cpu_positions;
     Buffer cpu_out_buf;
+    // The batched prompt's CPU half: the batch's xn2b rows read back once a layer (rows_ * n_embd), the compact rows
+    // gathered on the host from them in the expert-sorted order (rows_ * n_used * n_embd), and the per-expert tasks
+    // the pool runs.  These are host vectors; the misses' outputs are staged in the model's existing host-visible
+    // staging arena, which is free in this mode because no expert slice is gathered into it.
+    std::vector<float> cpu_batch_in;
+    std::vector<float> cpu_batch_x;
+    std::vector<CpuExpertBatch> cpu_batch_tasks;
     ExpertProfile profile_;     // the resident set's ranking when --expert-profile was given
     ExpertProfile run_use_;     // this run's counts when --dump-expert-use was given (layers() == 0 otherwise)
 
@@ -653,8 +660,13 @@ struct Gemma4Model::Impl {
     // The CPU-miss tier's half of the expert path: place this token's picks (resident or CPU), compute nothing but the
     // resident ones on the card, and mix the CPU outputs into ey before moe_sum.  All three are no-ops off the tier.
     void stage_experts_cpu(Layer& L, const std::vector<int32_t>& picked);
-    void layer_experts_cpu_hits(Layer& L);
+    void layer_experts_cpu_hits(Layer& L, const Buffer& xbuf, uint32_t x_base);
     void preload_cpu_residents();
+    // The batched prompt's CPU misses: the grouped (>= kBatchThreshold rows) and the per-token (a shorter call, or a
+    // layer without a device cache) forms.  Both read the miss's x from the host and leave the cache untouched.
+    void layer_experts_grouped_cpu(Layer& L, const MoeRows& rows, const std::vector<uint32_t>& missing, uint32_t n);
+    void layer_experts_batch_cpu(Layer& L, uint32_t t, const std::vector<int32_t>& picked,
+                                 const std::vector<float>& weights, const float* x);
     void layer_tail(Layer& L);
     void layer_moe_sum(Layer& L);
     void layer_tail_batch(Layer& L, uint32_t n);
@@ -1287,6 +1299,20 @@ void Gemma4Model::Impl::preload_cpu_residents() {
     const auto started = std::chrono::steady_clock::now();
     cpu_out_buf = dev_buffer(sizeof(float) * n_used * n_embd + kPad, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
     stats.staging_allocations += 1;
+    if (rows_ != 0) {
+        // The batched prompt's host half.  The staging arena is free in this mode (no expert slice is gathered), so
+        // the misses' compact outputs use it instead of a new device buffer; refuse a batch capacity whose outputs
+        // would not fit rather than run off the end.
+        cpu_batch_in.assign(static_cast<size_t>(rows_) * n_embd, 0.0f);
+        cpu_batch_x.assign(static_cast<size_t>(rows_) * n_used * n_embd, 0.0f);
+        cpu_batch_tasks.reserve(n_expert);
+        const uint64_t need = static_cast<uint64_t>(rows_) * n_used * n_embd * sizeof(float);
+        if (need > staging.size()) {
+            throw std::runtime_error("gemma4: the CPU tier's batch outputs need " + std::to_string(need) +
+                                     " bytes but the staging arena holds " + std::to_string(staging.size()) +
+                                     "; lower --prompt-batch");
+        }
+    }
     for (Layer& L : stack) {
         const uint32_t slots = L.cache.slots();
         if (slots == 0) continue;
@@ -1370,7 +1396,7 @@ void Gemma4Model::Impl::stage_experts_cpu(Layer& L, const std::vector<int32_t>& 
 // The resident picks' gate/up and down matvecs and the GeGLU that joins them; a CPU miss has no dispatch here, and
 // layer_moe_sum() later reads its output from the host.  The dispatch order and the slot arithmetic are layer_tail's,
 // so a resident expert computes exactly the value the all-GPU path computes.
-void Gemma4Model::Impl::layer_experts_cpu_hits(Layer& L) {
+void Gemma4Model::Impl::layer_experts_cpu_hits(Layer& L, const Buffer& xbuf, uint32_t x_base) {
     uint32_t hits = 0;
     for (uint32_t e = 0; e < n_used; ++e) hits += pick_miss[e] == 0 ? 1u : 0u;
     if (hits == 0) return;   // only misses: the first submission has no work at all
@@ -1379,8 +1405,8 @@ void Gemma4Model::Impl::layer_experts_cpu_hits(Layer& L) {
     for (uint32_t e = 0; e < n_used; ++e) {
         if (pick_miss[e] != 0) continue;
         const uint32_t slot = pick_slot[e];
-        mv(gu_device, L.gu.kind, L.gu.k, xn2, eg, e_ff, slot * L.gu.rows, 0, e * e_ff);
-        mv(gu_device, L.gu.kind, L.gu.k, xn2, eu, e_ff, slot * L.gu.rows + e_ff, 0, e * e_ff);
+        mv(gu_device, L.gu.kind, L.gu.k, xbuf, eg, e_ff, slot * L.gu.rows, x_base, e * e_ff);
+        mv(gu_device, L.gu.kind, L.gu.k, xbuf, eu, e_ff, slot * L.gu.rows + e_ff, x_base, e * e_ff);
     }
     const PushGeglu geglu{n_used * e_ff};
     dev->sequence_dispatch(kn_geglu, {&eg, &eu, &eh}, &geglu, sizeof(geglu), (n_used * e_ff + 255) / 256);
@@ -1520,6 +1546,14 @@ void Gemma4Model::Impl::layer_experts_grouped(Layer& L, const int32_t* picked, u
         if (L.cache.slot_of(e) < 0) missing.push_back(e);
     }
 
+    // The CPU-miss tier's grouped half: the resident experts run in place as above; the missing experts' compact rows
+    // are computed on the CPU from the host preload, and the two run concurrently.  A call with no misses keeps the
+    // all-GPU grouped path byte for byte (the branch is skipped).
+    if (cpu_experts_ && !missing.empty()) {
+        layer_experts_grouped_cpu(L, rows, missing, n);
+        return;
+    }
+
     // The compact input: each row's token row, gathered in expert-sorted order.  The host tables are written first;
     // both are host-visible, so the submit that follows sees them.
     std::memcpy(tokb.mapped(), rows.tok.data(), sizeof(int32_t) * rows.rr);
@@ -1602,6 +1636,174 @@ void Gemma4Model::Impl::layer_experts_grouped(Layer& L, const int32_t* picked, u
     layer_tail_batch(L, n);
 }
 
+// The batched prompt's CPU misses, >= kBatchThreshold rows: the resident experts' compact rows run through the
+// existing grouped GEMMs in the device slots, exactly as the all-GPU grouped path runs them; the missing experts'
+// compact rows are computed on the host from the host preload.  The GPU sequence is submitted asynchronously and the
+// CPU products run while it is in flight; after the wait, the misses' compact outputs are copied into yc, and the
+// existing scatter + moe_sum put every token's experts back in top-k order.
+//
+// Traffic: the batch's xn2b rows are read back once a layer (n * n_embd floats) and the misses' compact outputs are
+// uploaded (rr_missing * n_embd floats).  The 8x larger compact x buffer never crosses PCIe: the host builds it from
+// the n rows with the same tok table the GPU gather uses.  No expert weight is gathered, copied or written to a cache
+// slot; the resident set is the frozen one ExpertCache::preload established at load.
+void Gemma4Model::Impl::layer_experts_grouped_cpu(Layer& L, const MoeRows& rows,
+                                                  const std::vector<uint32_t>& missing, uint32_t n) {
+    const CpuExpertType gu_type = cpu_expert_type(L.gu.kind, "ffn_gate_up_exps.weight");
+    const CpuExpertType down_type = cpu_expert_type(L.down.kind, "ffn_down_exps.weight");
+    const auto t_experts = timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    // The compact tables the GPU gather and the scatter read, and the CPU's compact x rows.  The host readback is the
+    // n batch rows, not the rr compact rows (a host gather from them costs a memcpy and saves 7/8 of the readback).
+    std::memcpy(tokb.mapped(), rows.tok.data(), sizeof(int32_t) * rows.rr);
+    std::memcpy(placeb.mapped(), rows.place.data(), sizeof(int32_t) * rows.rr);
+    const auto t_input = timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    xn2b.download(cpu_batch_in.data(), sizeof(float) * static_cast<size_t>(n) * n_embd);
+    stats.cpu_batch_x_bytes += static_cast<uint64_t>(n) * n_embd * sizeof(float);
+    for (uint32_t p = 0; p < rows.rr; ++p) {
+        std::memcpy(cpu_batch_x.data() + static_cast<size_t>(p) * n_embd,
+                    cpu_batch_in.data() + static_cast<size_t>(rows.tok[p]) * n_embd, sizeof(float) * n_embd);
+    }
+    if (timing_) stats.phases.gather += elapsed_since(t_input);
+
+    // The resident experts: one submission, submitted without waiting.  The compact x gather is inside it because only
+    // the resident grouped GEMMs read xc; the CPU uses its own host compact rows.
+    bool any_resident = false;
+    for (const uint32_t e : rows.experts) {
+        if (L.cache.slot_of(e) >= 0) {
+            any_resident = true;
+            break;
+        }
+    }
+    if (any_resident) {
+        dev->sequence_begin();
+        const PushGatherRows gather{n_embd, n_embd, rows.rr, 0, 0};
+        dev->sequence_dispatch(kn_gather_rows, {&xn2b, &tokb, &xc}, &gather, sizeof(gather), rows.rr);
+        for (const uint32_t e : rows.experts) {
+            const int32_t slot = L.cache.slot_of(e);
+            if (slot < 0) continue;
+            expert_group(L, L.cache_gu, static_cast<uint32_t>(slot) * L.gu.rows, L.cache_down,
+                         static_cast<uint32_t>(slot) * L.down.rows, static_cast<uint32_t>(rows.bounds[e]),
+                         static_cast<uint32_t>(rows.counts[e]));
+        }
+        dev->sequence_end_async();
+    }
+
+    // The misses, one pool task per expert so its weights stay hot while its compact rows run.  Their compact outputs
+    // are written into the staging arena's free space; the next submission copies them to yc.
+    auto* const cpu_out = static_cast<float*>(staging.mapped());
+    cpu_batch_tasks.clear();
+    uint32_t cpu_rows = 0;
+    for (const uint32_t e : missing) {
+        const uint8_t* gate_up = L.gu.row_ptr(e * L.gu.rows);
+        const uint8_t* down = L.down.row_ptr(e * L.down.rows);
+        if (gate_up == nullptr || down == nullptr) {
+            throw std::runtime_error("gemma4: CPU experts need the host preload, and layer " +
+                                     std::to_string(&L - stack.data()) + " has no host copy of its experts");
+        }
+        const uint32_t first = static_cast<uint32_t>(rows.bounds[e]);
+        CpuExpertBatch batch;
+        batch.weights = {gate_up, down};
+        batch.x = cpu_batch_x.data() + static_cast<size_t>(first) * n_embd;
+        batch.out = cpu_out + static_cast<size_t>(first) * n_embd;
+        batch.rows = static_cast<uint32_t>(rows.counts[e]);
+        batch.x_stride = n_embd;
+        batch.out_stride = n_embd;
+        cpu_batch_tasks.push_back(batch);
+        cpu_rows += batch.rows;
+    }
+    const auto t_cpu = timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    try {
+        cpu_expert_batch(*cpu_pool_, gu_type, down_type, n_embd, e_ff, cpu_batch_tasks);
+    } catch (...) {
+        if (any_resident) dev->sequence_wait();
+        throw;
+    }
+    stats.cpu_experts += cpu_rows;
+    if (timing_) stats.phases.cpu += elapsed_since(t_cpu);
+    if (any_resident) dev->sequence_wait();
+
+    // The misses' outputs into yc, then the scatter and weighted sum in each token's original top-k order.
+    dev->sequence_begin();
+    uint64_t out_bytes = 0;
+    for (const uint32_t e : missing) {
+        const uint32_t first = static_cast<uint32_t>(rows.bounds[e]);
+        const uint32_t count = static_cast<uint32_t>(rows.counts[e]);
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * n_embd * sizeof(float);
+        dev->sequence_copy(staging, static_cast<VkDeviceSize>(first) * n_embd * sizeof(float), yc,
+                           static_cast<VkDeviceSize>(first) * n_embd * sizeof(float), bytes);
+        stats.copies += 1;
+        out_bytes += bytes;
+    }
+    stats.copy_bytes += out_bytes;
+    stats.cpu_batch_out_bytes += out_bytes;
+    const PushScatterRows scatter{n_embd, rows.rr, 0, 0};
+    dev->sequence_dispatch(kn_scatter_rows, {&yc, &placeb, &eyb}, &scatter, sizeof(scatter), rows.rr);
+    const PushMoeSumRows sum{n_embd, n_used, n};
+    dev->sequence_dispatch(kn_sum_rows, {&eyb, &wtsb, &fob}, &sum, sizeof(sum), (n_embd + 255) / 256, n);
+    dev->sequence_end();
+    stats.sequences += any_resident ? 2 : 1;
+    if (timing_) stats.phases.experts += elapsed_since(t_experts);
+    layer_tail_batch(L, n);
+}
+
+// A batched call below the grouped threshold, or a layer without a device cache: one token's CPU misses inside the
+// batch buffers.  The resident picks read xn2b at token t's row; the misses read `x`, the host copy of that row the
+// caller read back once for the layer's tokens.  The output goes to fob at t, the shape the batched tail reads.
+void Gemma4Model::Impl::layer_experts_batch_cpu(Layer& L, uint32_t t, const std::vector<int32_t>& picked,
+                                                const std::vector<float>& weights, const float* x) {
+    if (weights.size() != n_used || picked.size() != n_used) {
+        throw std::logic_error("gemma4: a batch token's router readback is not n_used values");
+    }
+    stage_experts_cpu(L, picked);
+    std::memcpy(wts.mapped(), weights.data(), sizeof(float) * n_used);
+    const auto t_experts = timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (cpu_misses.empty()) {
+        dev->sequence_begin();
+        layer_experts_cpu_hits(L, xn2b, t * n_embd);
+        const PushMoeSum sum{n_embd, n_used};
+        dev->sequence_dispatch(kn_sum, {&ey, &wts, &fo}, &sum, sizeof(sum), (n_embd + 255) / 256);
+        dev->sequence_copy(fo, 0, fob, static_cast<VkDeviceSize>(t) * n_embd * sizeof(float),
+                           static_cast<VkDeviceSize>(n_embd) * sizeof(float));
+        dev->sequence_end();
+        stats.sequences += 1;
+    } else {
+        dev->sequence_begin();
+        layer_experts_cpu_hits(L, xn2b, t * n_embd);
+        dev->sequence_end_async();
+        const auto t_cpu = timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        try {
+            cpu_expert_misses(*cpu_pool_, cpu_expert_type(L.gu.kind, "ffn_gate_up_exps.weight"),
+                              cpu_expert_type(L.down.kind, "ffn_down_exps.weight"), n_embd, e_ff, x, cpu_misses,
+                              cpu_out);
+        } catch (...) {
+            dev->sequence_wait();
+            throw;
+        }
+        const size_t misses = cpu_misses.size();
+        stats.cpu_experts += misses;
+        stats.cpu_batch_out_bytes += static_cast<uint64_t>(misses) * n_embd * sizeof(float);
+        if (timing_) stats.phases.cpu += elapsed_since(t_cpu);
+        dev->sequence_wait();
+        float* const dst = static_cast<float*>(cpu_out_buf.mapped());
+        std::memcpy(dst, cpu_out.data(), cpu_out.size() * sizeof(float));
+        dev->sequence_begin();
+        for (size_t m = 0; m < misses; ++m) {
+            dev->sequence_copy(cpu_out_buf, m * n_embd * sizeof(float), ey,
+                               static_cast<VkDeviceSize>(cpu_positions[m]) * n_embd * sizeof(float),
+                               n_embd * sizeof(float));
+            stats.copies += 1;
+            stats.copy_bytes += n_embd * sizeof(float);
+        }
+        const PushMoeSum sum{n_embd, n_used};
+        dev->sequence_dispatch(kn_sum, {&ey, &wts, &fo}, &sum, sizeof(sum), (n_embd + 255) / 256);
+        dev->sequence_copy(fo, 0, fob, static_cast<VkDeviceSize>(t) * n_embd * sizeof(float),
+                           static_cast<VkDeviceSize>(n_embd) * sizeof(float));
+        dev->sequence_end();
+        stats.sequences += 2;
+    }
+    if (timing_) stats.phases.experts += elapsed_since(t_experts);
+}
+
 Gemma4Model::Impl::~Impl() {
     if (router_out != nullptr) std::fclose(router_out);
     if (logits_out != nullptr) std::fclose(logits_out);
@@ -1681,9 +1883,6 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         // The tier is a serial-decode shape: the batched prompt path stages misses on the card as before, and the
         // prefetch and speculation paths have their own all-GPU assumptions.  Refuse the combinations rather than run
         // a path whose numbers the tier did not change.
-        if (params.prompt_batch != 0) {
-            throw std::runtime_error("gemma4: --cpu-experts is the serial decode path; run it with --prompt-batch 0");
-        }
         if (m.prefetch_experts_ != 0) {
             throw std::runtime_error("gemma4: --cpu-experts does not use --prefetch-experts; the CPU misses need no "
                                      "expert prefetch");
@@ -2484,7 +2683,7 @@ void Gemma4Model::Impl::graph_serial(int32_t token, uint32_t pos) {
             if (cpu_misses.empty()) {
                 // Every pick is resident: one submission with the all-GPU dispatches and no copy at all.
                 dev->sequence_begin();
-                layer_experts_cpu_hits(L);
+                layer_experts_cpu_hits(L, xn2, 0);
                 layer_moe_sum(L);
                 dev->sequence_end();
                 stats.sequences += 1;
@@ -2492,7 +2691,7 @@ void Gemma4Model::Impl::graph_serial(int32_t token, uint32_t pos) {
                 // The resident experts' submission first, then the CPU products while it runs, then the misses'
                 // outputs into ey and one submission that sums all eight in top-k order and runs the tail.
                 dev->sequence_begin();
-                layer_experts_cpu_hits(L);
+                layer_experts_cpu_hits(L, xn2, 0);
                 dev->sequence_end_async();
                 const auto t_cpu = timing ? std::chrono::steady_clock::now() : none;
                 try {
@@ -2688,10 +2887,22 @@ void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32
         if (n >= kBatchThreshold && L.cache.slots() != 0) {
             layer_experts_grouped(L, picked.data(), n);
         } else {
+            // A short call, or a layer without a device cache.  The CPU tier's per-token form reads xn2b's n rows back
+            // once for the whole layer, then every token's misses take their row from that host copy.
+            if (cpu_experts_) {
+                const auto t_x = timing ? std::chrono::steady_clock::now() : none;
+                xn2b.download(cpu_batch_in.data(), sizeof(float) * static_cast<size_t>(n) * n_embd);
+                stats.cpu_batch_x_bytes += static_cast<uint64_t>(n) * n_embd * sizeof(float);
+                if (timing) stats.phases.gather += elapsed_since(t_x);
+            }
             for (uint32_t t = 0; t < n; ++t) {
                 const std::vector<int32_t> p(picked.begin() + t * n_used, picked.begin() + (t + 1) * n_used);
                 const std::vector<float> w(weights.begin() + t * n_used, weights.begin() + (t + 1) * n_used);
-                layer_experts_batch(L, t, p, w);
+                if (cpu_experts_) {
+                    layer_experts_batch_cpu(L, t, p, w, cpu_batch_in.data() + static_cast<size_t>(t) * n_embd);
+                } else {
+                    layer_experts_batch(L, t, p, w);
+                }
             }
             layer_tail_batch(L, n);
         }

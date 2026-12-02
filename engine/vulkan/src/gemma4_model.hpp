@@ -219,6 +219,8 @@ public:
         uint64_t cpu_resident_bytes = 0;
         double cpu_resident_seconds = 0.0;
         uint64_t cpu_experts = 0;
+        uint64_t cpu_batch_x_bytes = 0;    // batched prompt: the xn2b rows read back to the host
+        uint64_t cpu_batch_out_bytes = 0;  // batched prompt: the misses' compact outputs written back to yc
 
         // W2: every layer's K and V buffers as allocated, in the run's format (fp32: 4 bytes a value, fp16: 2).
         uint64_t kv_bytes = 0;

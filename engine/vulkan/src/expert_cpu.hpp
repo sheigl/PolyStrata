@@ -70,6 +70,30 @@ float cpu_expert_dot(CpuExpertType type, const uint8_t* row, const float* x, uin
 void cpu_expert_dot4(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k,
                      float out[4]);
 
+// One weight row against up to four activation rows, `x_stride` floats apart: out[r] is the one-row product for row r
+// (bit for bit, its terms in the same order).  The weight row is decoded once, so an expert's group of compact rows
+// reads each of its weight rows once instead of once a row.
+void cpu_expert_dot_row(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t rows,
+                        uint32_t k, float out[4]);
+
+// One expert's several activation rows, for the batched prompt's compact rows: `rows` rows of x at `x_stride`
+// (floats between rows) through the same gate/up, tanh-GELU and down, each row's n_embd values written at `out_stride`.
+// A task is one expert, so its four-row products run while its weights are hot in cache; the pool's workers run the
+// experts.  This is the batched counterpart of cpu_expert_misses(), which is one x row against several experts.
+struct CpuExpertBatch {
+    CpuExpertRows weights;
+    const float* x = nullptr;    // the first activation row
+    float* out = nullptr;        // the first output row
+    uint32_t rows = 0;
+    uint32_t x_stride = 0;       // floats between x rows
+    uint32_t out_stride = 0;     // floats between output rows
+};
+
+// For each entry in `experts`, computes all of its rows.  Throws on a bad shape, a null pointer for a non-empty row
+// set, or a stride narrower than the row.  The call waits for its workers.
+void cpu_expert_batch(CpuExpertPool& pool, CpuExpertType gu_type, CpuExpertType down_type, uint32_t n_embd,
+                      uint32_t e_ff, const std::vector<CpuExpertBatch>& experts);
+
 // For each miss, in miss order: gate and up against x, tanh-GELU, then down against the activation, giving n_embd
 // values a miss.  `out` is resized to misses.size() * n_embd.  The pool's workers run the rows and the call waits for
 // them; the caller keeps the miss order, which is the top-k order moe_sum then uses.

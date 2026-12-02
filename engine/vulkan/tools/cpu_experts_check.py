@@ -5,8 +5,9 @@
 
 The tier changes arithmetic (float products on the host where the card runs its matvec shaders), so the gate is the
 ids it generates, not raw logits (docs/VULKAN_NEXT.md §0.3).  For a 128-token greedy decode and a 64-token sampled
-one, the runner is started twice with --dump-ids: once with the default all-GPU path and once with --cpu-experts.  The
-two id lists must be identical; a mismatch prints the first differing index and both sequences.
+one, and a ~1,000-token prompt through the grouped/batched path at --prompt-batch 256, the runner is started twice with
+--dump-ids: once with the default all-GPU path and once with --cpu-experts.  The two id lists must be identical; a
+mismatch prints the first differing index and both sequences.
 
 --write-profile sends the all-GPU greedy run's per-(layer, expert) counts (--dump-expert-use) to a temporary file and
 passes it to the CPU runs with --expert-profile, so the resident-set path is covered too.  Without it the CPU runs use
@@ -27,6 +28,12 @@ VULKAN_DIR = os.path.dirname(HERE)
 REPO_DIR = os.path.dirname(os.path.dirname(VULKAN_DIR))
 DEFAULT_RUNNER = os.path.join(REPO_DIR, "build-vulkan", "strata_vulkan_gemma4_run")
 PROMPT = "The capital of France is"
+LONG_PROMPT = (
+    "The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is Rome. "
+    "The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital of Belgium is Brussels. "
+    "The capital of the Netherlands is Amsterdam. The capital of Austria is Vienna. The capital of Poland is Warsaw. "
+    "The capital of Sweden is Stockholm. The capital of Norway is Oslo. The capital of Denmark is Copenhagen. "
+) * 12
 
 GREEDY = {"name": "greedy", "count": 128, "extra": ["--temp", "0", "--ignore-eos"]}
 SAMPLED = {
@@ -34,10 +41,17 @@ SAMPLED = {
     "count": 64,
     "extra": ["--temp", "0.8", "--top-k", "40", "--top-p", "0.95", "--seed", "1234", "--ignore-eos"],
 }
+# The grouped/batched prompt path: a ~1,000-token prompt in 256-row chunks.  The same cross-prompt profile is used.
+BATCH = {
+    "name": "batch-256",
+    "count": 8,
+    "prompt": LONG_PROMPT,
+    "extra": ["--temp", "0", "--ignore-eos", "--prompt-batch", "256"],
+}
 
 
 def run(runner, model, case, ids_path, cpu, profile=None, profile_out=None):
-    command = [runner, "--model", model, "--prompt", PROMPT, "-n", str(case["count"])]
+    command = [runner, "--model", model, "--prompt", case.get("prompt", PROMPT), "-n", str(case["count"])]
     command += case["extra"]
     command += ["--dump-ids", ids_path]
     if cpu:
@@ -88,7 +102,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="strata-vk4-cpu-experts-")
     profile = args.profile if args.profile else os.path.join(tmp, "expert_use.txt")
     ok = True
-    for case in (GREEDY, SAMPLED):
+    for case in (GREEDY, SAMPLED, BATCH):
         gpu_path = os.path.join(tmp, case["name"] + ".gpu.ids")
         cpu_path = os.path.join(tmp, case["name"] + ".cpu.ids")
         write_profile = args.write_profile and case is GREEDY

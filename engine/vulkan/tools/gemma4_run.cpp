@@ -821,10 +821,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--cpu-experts reads its misses from the host preload; leave --expert-ram on\n");
         return 2;
     }
-    if (params.cpu_experts && params.prompt_batch != 0) {
-        std::fprintf(stderr, "--cpu-experts is the serial decode path; run it with --prompt-batch 0\n");
-        return 2;
-    }
     if ((chat_mode || interactive) && !ids_in.empty()) {
         std::fprintf(stderr, "--chat and --interactive need prompt text, not --tokens\n");
         return 2;
@@ -1833,6 +1829,13 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(s.cpu_resident_experts),
                              static_cast<double>(s.cpu_resident_bytes) / (1024.0 * 1024.0 * 1024.0),
                              s.cpu_resident_seconds);
+                if (s.cpu_batch_x_bytes != 0 || s.cpu_batch_out_bytes != 0) {
+                    std::fprintf(stderr,
+                                 "stats: CPU batch: %.1f MB batch input rows read back, %.1f MB compact outputs "
+                                 "uploaded; no expert weights crossed PCIe\n",
+                                 static_cast<double>(s.cpu_batch_x_bytes) / (1024.0 * 1024.0),
+                                 static_cast<double>(s.cpu_batch_out_bytes) / (1024.0 * 1024.0));
+                }
             }
             // W3 step 2: the prefetch's own accounting.  `prefetched_experts` is what was gathered ahead (right or
             // wrong); `prefetch_used` is the picks that found their expert already in the arena, i.e. the misses the

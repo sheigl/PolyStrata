@@ -650,9 +650,61 @@ every first prompt token is a copy in the all-GPU path and a CPU product here. T
 decode is layer 33.7 ms, gather 2.2, experts 40.9 (of which CPU products 18.8, overlapped), head 7.2 and logits
 download 8.7 ms.
 
-The tier adds no expert VRAM: the measured process held **7,842,304,000 bytes (7.30 GiB)** with the automatic budget,
-which is the all-GPU model + cache total plus the 90 KiB output buffer, and **7,074,058,240 bytes (6.59 GiB)** with
-`--expert-vram-mib 4700`, under the 7.5 GB ceiling. Load is 21-23 s instead of 16-17 s: the 5.2 GiB resident fill.
+#### The batched prompt
+
+In a batched prompt (`--prompt-batch` on), `--cpu-experts` uses the grouped MoE's compact rows (`MoeRows`): the
+resident experts run through the existing grouped GEMMs in their cache slots, and each missing expert's compact rows
+are computed on the CPU from the host preload. The host reads back the batch's `xn2b` rows once a layer (n * n_embd
+floats, 2.9 MB at 256 rows), gathers them into the compact order with the same `tok` table the GPU gather uses, and
+writes the misses' compact outputs into the free staging arena. The resident submission is started with
+`sequence_end_async`; the CPU products run while it is in flight; after `sequence_wait` the misses' outputs are
+copied into `yc`, and the existing `scatter_rows` + `moe_sum_rows` put every token's experts back in top-k order. A
+call below the batch threshold, or a layer without a device cache, uses the per-token form on the same host copy.
+The CPU product reads an expert's weight row once for up to four compact rows (`cpu_expert_dot_row`), which is what
+makes the 1,000-token prompt pay.
+
+The 1,022-token prompt (the same sentence twelve times), `--temp 0 --ignore-eos`, `-n 8`, measured on the RX 580,
+2026-12-02:
+
+| Configuration | Resident | Wall | tok/s | Expert bytes over PCIe |
+| --- | ---: | ---: | ---: | ---: |
+| all-GPU, batch 256 | 0.3% | 76.07 s | 13.44 | 35.1 GB gathered + copied |
+| CPU, batch 256, profile from another prompt | 76.3% | 67.48 s | 15.14 | 0 |
+| CPU, batch 256, profile from the same prompt | 94.4% | 43.69 s | 23.39 | 0 |
+| all-GPU, batch 32 | 2.7% | 240.30 s | 4.25 | 170.9 GB gathered + copied |
+| CPU, batch 32, profile from another prompt | 77.8% | 90.69 s | 11.27 | 0 |
+| CPU, batch 32, profile from the same prompt | 94.9% | 60.57 s | 16.87 | 0 |
+
+The same-prompt profile is an upper bound; the cross-prompt figure is the fair one. The all-GPU column is this
+session's run (the handover's 11.51 tok/s at batch 256 and 3.37 at 32 used a 1,019-token prompt). The CPU path's PCIe
+traffic is the misses' input and output rows, never their weights: batch 256 with the same-prompt profile read back
+326.1 MB of batch input and uploaded 149.7 MB of compact outputs over the whole prompt, against 35.1 GB of expert
+gathers and copies all-GPU. Batch 32 read 289.3 MB and uploaded 136.3 MB, against 170.9 GB. `gathered_bytes` and
+`arena_fills` stay 0 in this mode, and the cache has 0 evictions: the resident set is the one loaded at startup.
+
+#### The CPU thread count
+
+`--cpu-threads 0`, the default, uses the hardware's count (this box reports 40 workers on 20 logical CPUs). The
+128-token greedy and 64-token sampled decodes with a profile from a different prompt (69.9% resident) measured:
+
+| Threads | Greedy 128 | Sampled 64 | CPU products, greedy |
+| ---: | ---: | ---: | ---: |
+| 8 | 5.60 tok/s | 5.23 tok/s | 106.4 ms/position |
+| 16 | 6.84 | 6.74 | 78.2 |
+| 20 | 7.34 | 7.48 | 69.3 |
+| 32 | 7.40 | 7.52 | 65.3 |
+| 40 (default 0) | 7.30 | 7.05 | 66.7 |
+
+32 threads measured best and 20 was within 1% on greedy, but the default stays 0: the hardware count is within 1.4%
+on greedy and 6.6% on sampled, and a fixed 32 would be wrong on a machine with fewer CPUs. `--cpu-threads 32` is the
+recommended value on this box when the prompt is CPU-heavy.
+
+The tier adds no expert VRAM. The serial decode's automatic-budget process held **7,842,304,000 bytes (7.30 GiB)**
+and its `--expert-vram-mib 4700` run **7,074,058,240 bytes (6.59 GiB)**. The batched prompt's automatic-budget process
+held **7,839,371,264 bytes (7.30 GiB)**: its own buffers are in the model's total (2,333 MiB at batch 256) and the CPU
+tier adds no device buffer, reusing the staging arena for the misses' outputs. The batch 256 run at
+`--expert-vram-mib 4700` held **7,365,644,288 bytes (6.86 GiB)**, under the 7.5 GB ceiling, and still ran at 23.46
+tok/s. Load is 21-24 s instead of 16-17 s: the 5.2 GiB resident fill.
 
 **What was checked.** The CPU decoders are compared with independent double decodes of the GGUF block formulas, and
 the four-row products with four one-row products bit for bit; with `STRATA_VK_MODEL` the same checks run on real
@@ -660,17 +712,23 @@ expert slices (Q4_K gate/up and Q8_0 down, experts 0 and 127), worst relative er
 resident-set ranking has its own host test. The token ids are identical to the all-GPU path on a 128-token greedy
 decode and a 64-token sampled decode, with the first-slots set and with a profile (the ids diverged while a profile
 preload bug copied the wrong expert; that was caught by this test and fixed). The four golden texts are 4/4 with
-`--cpu-experts` and a profile, and the default all-GPU path is still 4/4. `ctest` with the model and the mmproj is
-**27/27** (25 passed, 2 draft/spec tests skipped), 580.38 s, including `tools/cpu_experts_check.py` (128 greedy and 64
-sampled, writing and using a profile) at 145.5 s.
+`--cpu-experts` and a profile, and the default all-GPU path is still 4/4. The batched prompt's ids were identical to
+the serial path for the batch test's 1, 31, 32, 33, 64 and 200-token prompts, and to the all-GPU batch path for the
+1,022-token prompt at batch 256 and 32. `ctest` with the model and the mmproj is **27/27** (25 passed, 2 draft/spec
+tests skipped), 855.16 s: the batch test 313 s (including its CPU-batch model) and
+`tools/cpu_experts_check.py` (128 greedy, 64 sampled and the 1,022-token batch 256 prompt, writing and using a
+profile) 345 s.
 
-**Limits.** The tier is serial decode only: `--prompt-batch`, `--prefetch-experts` and `--spec` are refused rather
-than run through an all-GPU assumption, so a prompt is prefilled one token at a time. The resident set is static for
-the whole run; a profile is what makes it hot, and a per-prompt or evolving set is not implemented. CPU float
-arithmetic differs from the shaders, so a near-tie can flip; the tested prompts matched, but that is measured, not
-guaranteed (the project's golden rule is the generated text/ids). The pool used the hardware's 40 threads; no NUMA
-placement or vectorized four-row kernel was added. llama.cpp's CPU prefill and decode (60.14/20.38 tok/s in the
-handover) remain far ahead: this closes part of the Vulkan port's miss cost, not that gap.
+**Limits.** The tier runs serial decode and a batched prompt's grouped MoE; a call below the batch threshold or a
+layer without a device cache uses the per-token form. `--prefetch-experts` and `--spec` are refused rather than run
+through an all-GPU assumption. The resident set is static for the whole run; a profile is what makes it hot, and a
+per-prompt or evolving set is not implemented, so a cross-prompt profile is the fair figure and the same-prompt one
+is an upper bound. CPU float arithmetic differs from the shaders, so a near-tie can flip; the tested prompts
+matched, but that is measured, not guaranteed (the project's golden rule is the generated text/ids). The default
+pool is the hardware's 40 threads; 32 measured best, and no NUMA placement or wider SIMD kernel was added. The
+batched CPU product reads an expert's weights once for four compact rows; a single row still uses the one-row
+kernel. llama.cpp's CPU prefill and decode (60.14/20.38 tok/s in the handover) remain far ahead: this closes part of
+the Vulkan port's miss cost, not that gap.
 
 ### The golden rule: byte-exact text, not per-logit parity
 

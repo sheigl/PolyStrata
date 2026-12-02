@@ -15,6 +15,10 @@ namespace {
 // active run's fn_, n_ and next_.
 thread_local bool in_task = false;
 
+// Each pool thread's activation scratch for the batched product.  It is a namespace thread_local, so a worker that
+// runs a task reaches its own vector; a local thread_local captured by reference would be the caller's one.
+thread_local std::vector<float> batch_act;
+
 struct TaskScope {
     TaskScope() { in_task = true; }
     ~TaskScope() { in_task = false; }
@@ -183,6 +187,120 @@ void dot_rows(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const 
     for (int r = 0; r < R; ++r) out[r] = sum[r];
 }
 
+// One weight row against R activation rows.  The per-row accumulation order is dot_rows' own, so each out[r] is bit
+// for bit the one-row product; only the weight decode is shared.
+template <int R>
+void dot_row_x(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t k, float* out) {
+    float sum[R];
+    for (int r = 0; r < R; ++r) sum[r] = 0.0f;
+    switch (type) {
+        case CpuExpertType::F32: {
+            const float* w = reinterpret_cast<const float*>(row);
+            for (uint32_t i = 0; i < k; ++i) {
+                const float wv = w[i];
+                for (int r = 0; r < R; ++r) sum[r] += wv * x[static_cast<uint64_t>(r) * x_stride + i];
+            }
+            break;
+        }
+        case CpuExpertType::Q8_0: {
+            if (k % 32 != 0) throw std::runtime_error("Q8_0 expert row k is not a multiple of 32");
+            for (uint32_t b = 0; b < k / 32; ++b) {
+                const uint8_t* block = row + static_cast<size_t>(b) * 34;
+                const float d = half_to_float(static_cast<uint16_t>(block[0] | (block[1] << 8)));
+                const int8_t* q = reinterpret_cast<const int8_t*>(block + 2);
+                float acc[R];
+                for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const float qv = static_cast<float>(q[i]);
+                    for (int r = 0; r < R; ++r) acc[r] += qv * x[static_cast<uint64_t>(r) * x_stride + b * 32 + i];
+                }
+                for (int r = 0; r < R; ++r) sum[r] += d * acc[r];
+            }
+            break;
+        }
+        case CpuExpertType::Q5_0: {
+            if (k % 32 != 0) throw std::runtime_error("Q5_0 expert row k is not a multiple of 32");
+            for (uint32_t b = 0; b < k / 32; ++b) {
+                const uint8_t* block = row + static_cast<size_t>(b) * 22;
+                const float d = half_to_float(static_cast<uint16_t>(block[0] | (block[1] << 8)));
+                uint32_t qh = 0;
+                std::memcpy(&qh, block + 2, sizeof(qh));
+                float acc[R];
+                for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const int lo = static_cast<int>((block[6 + j] & 0xFu) | (((qh >> j) & 1u) << 4)) - 16;
+                    const int hi = static_cast<int>((block[6 + j] >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+                    for (int r = 0; r < R; ++r) {
+                        acc[r] += static_cast<float>(lo) * x[static_cast<uint64_t>(r) * x_stride + b * 32 + j];
+                        acc[r] += static_cast<float>(hi) * x[static_cast<uint64_t>(r) * x_stride + b * 32 + 16 + j];
+                    }
+                }
+                for (int r = 0; r < R; ++r) sum[r] += d * acc[r];
+            }
+            break;
+        }
+        case CpuExpertType::Q4_K: {
+            if (k % 256 != 0) throw std::runtime_error("Q4_K expert row k is not a multiple of 256");
+            for (uint32_t b = 0; b < k / 256; ++b) {
+                const uint8_t* block = row + static_cast<size_t>(b) * 144;
+                const float d = half_to_float(static_cast<uint16_t>(block[0] | (block[1] << 8)));
+                const float dmin = half_to_float(static_cast<uint16_t>(block[2] | (block[3] << 8)));
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t sc = 0, mn = 0;
+                    q4_k_scale_min(j, block + 4, sc, mn);
+                    const bool high = (j & 1) != 0;
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t byte = block[16 + (j / 2) * 32 + l];
+                        const int q = high ? (byte >> 4) : (byte & 0xF);
+                        const float wv = d * static_cast<float>(sc) * static_cast<float>(q) -
+                                         dmin * static_cast<float>(mn);
+                        for (int r = 0; r < R; ++r) {
+                            sum[r] += wv * x[static_cast<uint64_t>(r) * x_stride + b * 256 + j * 32 + l];
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case CpuExpertType::Q6_K: {
+            if (k % 256 != 0) throw std::runtime_error("Q6_K expert row k is not a multiple of 256");
+            for (uint32_t b = 0; b < k / 256; ++b) {
+                const uint8_t* block = row + static_cast<size_t>(b) * 210;
+                const uint8_t* ql = block;
+                const uint8_t* qh = block + 128;
+                const int8_t* sc = reinterpret_cast<const int8_t*>(block + 192);
+                const float d = half_to_float(static_cast<uint16_t>(block[208] | (block[209] << 8)));
+                for (int hf = 0; hf < 2; ++hf) {
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int q1 = static_cast<int>((ql[l] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                        const int q2 = static_cast<int>((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                        const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                        const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                        const uint32_t base = b * 256 + hf * 128;
+                        const float w1 = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+                        const float w2 = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+                        const float w3 = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+                        const float w4 = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+                        for (int r = 0; r < R; ++r) {
+                            const uint64_t xb = static_cast<uint64_t>(r) * x_stride + base;
+                            sum[r] += w1 * x[xb + l];
+                            sum[r] += w2 * x[xb + 32 + l];
+                            sum[r] += w3 * x[xb + 64 + l];
+                            sum[r] += w4 * x[xb + 96 + l];
+                        }
+                    }
+                    ql += 64;
+                    qh += 32;
+                    sc += 8;
+                }
+            }
+            break;
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = sum[r];
+}
+
 float gelu_tanh(float g) {
     return 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));
 }
@@ -285,6 +403,67 @@ void cpu_expert_dot4(CpuExpertType type, const uint8_t* row, uint64_t row_bytes,
     if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot4 has a null pointer");
     if (row_bytes == 0) throw std::runtime_error("CPU expert dot4 has no row stride");
     dot_rows<4>(type, row, row_bytes, x, k, out);
+}
+
+void cpu_expert_dot_row(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t rows,
+                        uint32_t k, float out[4]) {
+    if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot row has a null pointer");
+    if (rows == 0 || rows > 4) throw std::runtime_error("CPU expert dot row needs 1..4 rows");
+    if (x_stride < k) throw std::runtime_error("CPU expert dot row has a narrow stride");
+    switch (rows) {
+        case 1: dot_row_x<1>(type, row, x, x_stride, k, out); break;
+        case 2: dot_row_x<2>(type, row, x, x_stride, k, out); break;
+        case 3: dot_row_x<3>(type, row, x, x_stride, k, out); break;
+        case 4: dot_row_x<4>(type, row, x, x_stride, k, out); break;
+    }
+}
+
+void cpu_expert_batch(CpuExpertPool& pool, CpuExpertType gu_type, CpuExpertType down_type, uint32_t n_embd,
+                      uint32_t e_ff, const std::vector<CpuExpertBatch>& experts) {
+    if (n_embd == 0 || e_ff == 0) throw std::runtime_error("CPU expert batch has an empty shape");
+    if (n_embd % 4 != 0 || e_ff % 4 != 0) {
+        throw std::runtime_error("CPU expert batch needs widths divisible by 4 for its four-row products");
+    }
+    const uint64_t gu_row = cpu_expert_row_bytes(gu_type, n_embd);
+    const uint64_t down_row = cpu_expert_row_bytes(down_type, e_ff);
+    for (size_t e = 0; e < experts.size(); ++e) {
+        const CpuExpertBatch& b = experts[e];
+        if (b.rows == 0) continue;
+        if (b.weights.gate_up == nullptr || b.weights.down == nullptr || b.x == nullptr || b.out == nullptr) {
+            throw std::runtime_error("CPU expert batch entry " + std::to_string(e) + " has a null pointer");
+        }
+        if (b.x_stride < n_embd || b.out_stride < n_embd) {
+            throw std::runtime_error("CPU expert batch entry " + std::to_string(e) + " has a narrow stride");
+        }
+    }
+    pool.run(static_cast<int>(experts.size()), [&](int task) {
+        const CpuExpertBatch& b = experts[static_cast<size_t>(task)];
+        if (b.rows == 0) return;
+        if (batch_act.size() < static_cast<size_t>(4) * e_ff) batch_act.resize(static_cast<size_t>(4) * e_ff);
+        // Four compact rows a pass: every weight row is decoded once for the four, the read that dominates.  The
+        // activation is kept as four [e_ff] rows for the down projection's own four-row pass.
+        for (uint32_t first = 0; first < b.rows; first += 4) {
+            const uint32_t nr = std::min(4u, b.rows - first);
+            const float* const x = b.x + static_cast<size_t>(first) * b.x_stride;
+            float* const out = b.out + static_cast<size_t>(first) * b.out_stride;
+            for (uint32_t row = 0; row < e_ff; ++row) {
+                float g[4], u[4];
+                cpu_expert_dot_row(gu_type, b.weights.gate_up + static_cast<uint64_t>(row) * gu_row, x, b.x_stride,
+                                   nr, n_embd, g);
+                cpu_expert_dot_row(gu_type, b.weights.gate_up + static_cast<uint64_t>(e_ff + row) * gu_row, x,
+                                   b.x_stride, nr, n_embd, u);
+                for (uint32_t r = 0; r < nr; ++r) {
+                    batch_act[static_cast<size_t>(r) * e_ff + row] = gelu_tanh(g[r]) * u[r];
+                }
+            }
+            for (uint32_t row = 0; row < n_embd; ++row) {
+                float y[4];
+                cpu_expert_dot_row(down_type, b.weights.down + static_cast<uint64_t>(row) * down_row,
+                                   batch_act.data(), e_ff, nr, e_ff, y);
+                for (uint32_t r = 0; r < nr; ++r) out[static_cast<size_t>(r) * b.out_stride + row] = y[r];
+            }
+        }
+    });
 }
 
 void cpu_expert_misses(CpuExpertPool& pool, CpuExpertType gu_type, CpuExpertType down_type, uint32_t n_embd,

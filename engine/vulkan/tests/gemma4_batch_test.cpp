@@ -1882,6 +1882,42 @@ bool test_model(Device& device, const std::string& path) {
         }
     }
 
+    // The CPU-miss tier's batched prompt: the same six prompts through a model whose resident experts stay on the
+    // card and whose missing experts' compact rows are computed on the CPU from the host preload.  The generated ids
+    // must be the serial path's, the cache must not move, and no expert bytes may be gathered.
+    std::vector<std::vector<int32_t>> cpu_batch(n_cases);
+    {
+        Gemma4Params params;
+        params.ctx = ctx;
+        params.prompt_batch = 32;
+        params.cpu_experts = true;
+        params.force_experts = forces;
+        Gemma4Model model = Gemma4Model::load(*file, device, params);
+        logits.assign(model.vocab(), 0.0f);
+        for (size_t i = 0; i < n_cases; ++i) {
+            const std::vector<int32_t> prompt(ids.begin(), ids.begin() + lengths[i]);
+            const auto t0 = std::chrono::steady_clock::now();
+            cpu_batch[i] = run_prompt(model, 32, prompt, want, logits);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("  %3u tokens, CPU batch 32: %.2f s (%.2f tokens/s incl. %u generated)\n", lengths[i],
+                        seconds, static_cast<double>(lengths[i] + want - 1) / seconds, want);
+        }
+        const Gemma4Model::Stats& st = model.stats();
+        expect(st.cpu_experts != 0, "the CPU batch path computed no expert row");
+        expect(st.cpu_batch_x_bytes != 0 && st.cpu_batch_out_bytes != 0,
+               "the CPU batch path reported no input/output traffic");
+        expect(st.gathered_bytes == 0 && st.arena_fills == 0,
+               "the CPU batch path gathered expert weights into the staging arena");
+        expect(st.cache_evictions == 0, "the CPU batch path moved the expert cache");
+        std::printf("  CPU batch: %llu rows on the CPU, %.1f MB x read back, %.1f MB outputs uploaded, "
+                    "%.1f MB gathered (must be 0), %llu evictions\n",
+                    static_cast<unsigned long long>(st.cpu_experts),
+                    static_cast<double>(st.cpu_batch_x_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(st.cpu_batch_out_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(st.gathered_bytes) / (1024.0 * 1024.0),
+                    static_cast<unsigned long long>(st.cache_evictions));
+    }
+
     bool ok = true;
     for (size_t i = 0; i < n_cases; ++i) {
         bool same = serial[i].size() == batched[i].size();
@@ -1899,6 +1935,16 @@ bool test_model(Device& device, const std::string& path) {
             std::printf("\n");
         } else {
             std::printf("  %u tokens: %zu generated ids match\n", lengths[i], batched[i].size());
+        }
+        if (cpu_batch[i] != serial[i]) {
+            ok = false;
+            std::printf("  %u tokens, CPU batch: generated ids differ\n    serial   :", lengths[i]);
+            for (const int32_t id : serial[i]) std::printf(" %d", id);
+            std::printf("\n    CPU batch:");
+            for (const int32_t id : cpu_batch[i]) std::printf(" %d", id);
+            std::printf("\n");
+        } else {
+            std::printf("  %u tokens, CPU batch: %zu generated ids match\n", lengths[i], cpu_batch[i].size());
         }
         if (!single_chunk[i].empty()) {
             if (single_chunk[i] != serial[i]) {
