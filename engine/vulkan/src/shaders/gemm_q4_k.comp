@@ -28,7 +28,7 @@ layout(local_size_x = 64) in;
 
 layout(constant_id = 0) const uint SH_UINTS = 576u;
 
-const uint TOKENS = 8u;   // tokens a workgroup accumulates before one reduction
+layout(constant_id = 1) const uint TOKENS = 8u;   // tokens a workgroup accumulates before one reduction
 
 layout(binding = 0) readonly buffer W { uint w[]; };
 layout(binding = 1) readonly buffer X { vec4 x[]; };

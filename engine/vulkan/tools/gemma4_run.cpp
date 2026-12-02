@@ -594,6 +594,7 @@ int main(int argc, char** argv) {
     bool spec_batched = false;
     bool spec_sequential = false;
     bool serve = false;
+    uint32_t dense_bench = 0;
     Gemma4Params params;
 
     const char* usage =
@@ -602,7 +603,7 @@ int main(int argc, char** argv) {
         "          [--ignore-eos] [--kv fp32|fp16]\n"
         "          [--expert-ram on|off] [--expert-ram-gb N] [--expert-vram-mib N]\n"
         "          [--cpu-experts [--cpu-threads N]] [--cpu-adaptive] [--expert-profile FILE] [--dump-expert-use FILE]\n"
-        "          [--prompt-batch N] [--prefetch-experts N]\n"
+        "          [--prompt-batch N] [--dense-tokens N] [--dense-bench N] [--prefetch-experts N]\n"
         "          [--draft-model PATH] [--draft-vocab N] [--spec N] [--spec-follow]\n"
         "          [--spec-oracle] [--spec-corrupt N] [--spec-batched | --spec-sequential]\n"
         "          [--spec-no-ring] [--window-hashes]\n"
@@ -710,6 +711,20 @@ int main(int argc, char** argv) {
             params.expert_profile = value("--expert-profile");
         } else if (a == "--dump-expert-use") {
             params.expert_use_out = value("--dump-expert-use");
+        } else if (a == "--dense-tokens") {
+            const long v = std::strtol(value("--dense-tokens"), nullptr, 10);
+            if (v < 1 || v > 32) {
+                std::fprintf(stderr, "--dense-tokens wants 1..32 (the grouped GEMM's token accumulator group), not %ld\n", v);
+                return 2;
+            }
+            params.dense_tokens = static_cast<uint32_t>(v);
+        } else if (a == "--dense-bench") {
+            const long v = std::strtol(value("--dense-bench"), nullptr, 10);
+            if (v < 1 || v > static_cast<long>(strata::vk::kBatchRowsMax)) {
+                std::fprintf(stderr, "--dense-bench wants 1..%u rows, not %ld\n", strata::vk::kBatchRowsMax, v);
+                return 2;
+            }
+            dense_bench = static_cast<uint32_t>(v);
         } else if (a == "--prefetch-experts") {
             const long v = std::strtol(value("--prefetch-experts"), nullptr, 10);
             if (v < 0 || v > 16) {
@@ -820,6 +835,10 @@ int main(int argc, char** argv) {
     if (params.expert_ram_gb < 0.0) {
         std::fprintf(stderr, "--expert-ram-gb must not be negative\n");
         return 2;
+    }
+    if (dense_bench != 0) {
+        // The bench needs the grouped GEMM's batch buffers for its row count; the prompt is never run.
+        if (params.prompt_batch < dense_bench) params.prompt_batch = dense_bench;
     }
     if (params.cpu_threads != 0 && !params.cpu_experts) {
         std::fprintf(stderr, "--cpu-threads needs --cpu-experts\n");
@@ -1073,6 +1092,11 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "\n");
             }
+        }
+
+        if (dense_bench != 0) {
+            model.dense_bench(dense_bench);
+            return 0;
         }
 
         if (serve) {

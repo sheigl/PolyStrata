@@ -102,6 +102,13 @@ struct Gemma4Params {
     // batching).  The capacity is capped at kBatchRowsMax, and forward_batch refuses a call larger than it.
     uint32_t prompt_batch = 0;
 
+    // Workstream D: the grouped GEMM's token group size (the shaders' TOKENS specialization constant).  The
+    // W1 kernel was 8; 16/32 decode each staged weight row once for more tokens and halve/quarter the per-group scale
+    // decodes, at the cost of more accumulator registers.  Batch path only; the serial path never uses the grouped
+    // GEMM, so its output is unchanged.  The chosen default is 32 for Q4_K/Q8_0/F32; Q6_K is capped at 8 inside the
+    // model because its shader spills at 16/32 (measured).  --dense-tokens overrides.
+    uint32_t dense_tokens = 32;
+
     // The CPU-miss expert tier (opt-in; off by default, and the default path stays byte for byte the all-GPU one).
     // The resident experts stay in the layer's device cache; a pick that is not resident is computed on the CPU from
     // the --expert-ram host preload, read-only, instead of being gathered and copied.  The device caches are filled
@@ -297,6 +304,11 @@ public:
     // the prompt's last forward has ended and before the first decode token; both throw when `cpu_adaptive` is off.
     void begin_adaptive_prompt();
     void preload_prompt_hot_set();
+
+    // Workstream D: a dense-projection microbenchmark (Q/K/V/O, FFN gate/up/down) over `n` batch rows, printing each
+    // shape's time, weight bytes and bandwidth.  It needs a model loaded with prompt_batch >= n; it only times the
+    // existing grouped GEMM and changes no buffer's meaning.  Not used by a normal run.
+    void dense_bench(uint32_t n);
 
     // Runs one token at `pos`, leaving the vocabulary's logits (after the soft cap) in `logits()`.
     void forward(int32_t token, uint32_t pos);

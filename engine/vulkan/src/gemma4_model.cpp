@@ -19,6 +19,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -119,6 +120,18 @@ CpuExpertType cpu_expert_type(Kind kind, const std::string& name) {
         default:
             throw std::runtime_error("gemma4: " + name + " has no CPU expert kernel (Q4_0 is not one of its formats)");
     }
+}
+
+const char* kind_name(Kind kind) {
+    switch (kind) {
+        case kF32: return "F32";
+        case kQ8_0: return "Q8_0";
+        case kQ5_0: return "Q5_0";
+        case kQ4_0: return "Q4_0";
+        case kQ4_K: return "Q4_K";
+        case kQ6_K: return "Q6_K";
+    }
+    return "?";
 }
 
 // The matvec shape rules §6/S4 checks while loading, so a wrong tensor names itself instead of running.
@@ -560,6 +573,7 @@ struct Gemma4Model::Impl {
     std::vector<CpuExpertBatch> cpu_batch_tasks;
     ExpertProfile profile_;     // the resident set's ranking when --expert-profile was given
     ExpertProfile run_use_;     // this run's counts when --dump-expert-use was given (layers() == 0 otherwise)
+    uint32_t dense_tokens_ = 8;   // workstream D: the grouped GEMM's TOKENS specialization constant (batch path only)
     bool cpu_adaptive_ = false; // workstream A: replace the resident set with the prompt's own top slots before decode
     bool adaptive_collecting_ = false;   // true between begin_adaptive_prompt() and preload_prompt_hot_set()
     ExpertProfile prompt_use_;  // the current prompt's per-layer picks (adaptive mode only)
@@ -586,7 +600,7 @@ struct Gemma4Model::Impl {
     // W1 Milestone 3's blocked attention, one pipeline per head width (its specialization constant sizes the Q rows'
     // shared array, 16.5 KiB at 512 and 8.3 at 256).
     Kernel kn_attn_block_256, kn_attn_block_512;
-    std::map<std::pair<int, uint32_t>, Kernel> gemms;
+    std::map<std::tuple<int, uint32_t, uint32_t>, Kernel> gemms;
 
     // Diagnostics (plan §9, VK4-S4-4): null unless Gemma4Params asked for them, so the default path writes nothing.
     std::FILE* router_out = nullptr;
@@ -610,7 +624,8 @@ struct Gemma4Model::Impl {
     Mat mat(const std::string& name, uint32_t rows, uint32_t k);
     Mat expert_mat(const std::string& name, uint32_t rows, uint32_t k, uint32_t experts);
     Kernel& matvec(Kind kind, uint32_t k);
-    Kernel& gemm(Kind kind, uint32_t k);
+    uint32_t gemm_tokens(Kind kind) const;
+    Kernel& gemm(Kind kind, uint32_t k, uint32_t tokens = 0);   // 0: the dense default (Q6_K capped at 8)
 
     // --- the forward pass
     void forward(int32_t token, uint32_t pos);
@@ -633,9 +648,10 @@ struct Gemma4Model::Impl {
     // y_base + t*y_stride.  W1 Milestone 2 adds `row0`: the first weight row, which is an expert's slice of the
     // staging round buffer or of its cache slot.
     void mv_rows(const Mat& m, const Buffer& x, Buffer& y, uint32_t rows, uint32_t x_base, uint32_t x_stride,
-                 uint32_t y_base, uint32_t y_stride, uint32_t n_tokens, uint32_t row0 = 0);
+                 uint32_t y_base, uint32_t y_stride, uint32_t n_tokens, uint32_t row0 = 0, uint32_t tokens = 0);
     void mv_rows(const Buffer& w, Kind kind, uint32_t k, const Buffer& x, Buffer& y, uint32_t rows, uint32_t x_base,
-                 uint32_t x_stride, uint32_t y_base, uint32_t y_stride, uint32_t n_tokens, uint32_t row0 = 0);
+                 uint32_t x_stride, uint32_t y_base, uint32_t y_stride, uint32_t n_tokens, uint32_t row0 = 0,
+                 uint32_t tokens = 0);
     void rms(const Buffer& x, const Buffer& w, Buffer& y);
     void rms_rows(const Buffer& x, const Buffer& w, Buffer& y, uint32_t rows);
     void add(const Buffer& a, const Buffer& b, Buffer& out);
@@ -838,13 +854,21 @@ Kernel& Gemma4Model::Impl::matvec(Kind kind, uint32_t k) {
 }
 
 // A grouped GEMM's pipeline per (type, k), created at load when the batched path is on (see matvec's note).
-Kernel& Gemma4Model::Impl::gemm(Kind kind, uint32_t k) {
-    const auto key = std::make_pair(static_cast<int>(kind), k);
+uint32_t Gemma4Model::Impl::gemm_tokens(Kind kind) const {
+    // Q6_K's shader spills at 16/32 accumulators: V measured 8.61/11.57/22.07 ms at n=256 and 1.32/1.37/2.37 at
+    // n=32, while Q4_K/Q8_0/F32 gain from 16/32.  Keep Q6_K at 8; the other types use the requested group.
+    return kind == kQ6_K ? std::min(dense_tokens_, 8u) : dense_tokens_;
+}
+
+Kernel& Gemma4Model::Impl::gemm(Kind kind, uint32_t k, uint32_t tokens) {
+    tokens = tokens == 0 ? gemm_tokens(kind) : tokens;
+    const auto key = std::make_tuple(static_cast<int>(kind), k, tokens);
     const auto it = gemms.find(key);
     if (it != gemms.end()) return it->second;
     size_t words = 0;
     const uint32_t* spirv = gemm_spirv_of(kind, words);
-    return gemms.emplace(key, dev->create_kernel(spirv, words, 3, sizeof(PushGemm), {gemm_spec_words(kind, k)}))
+    return gemms.emplace(key, dev->create_kernel(spirv, words, 3, sizeof(PushGemm),
+                                                 {gemm_spec_words(kind, k), tokens}))
         .first->second;
 }
 
@@ -861,15 +885,15 @@ void Gemma4Model::Impl::mv(const Mat& m, const Buffer& x, Buffer& y, uint32_t ro
 
 void Gemma4Model::Impl::mv_rows(const Buffer& w, Kind kind, uint32_t k, const Buffer& x, Buffer& y, uint32_t rows,
                                 uint32_t x_base, uint32_t x_stride, uint32_t y_base, uint32_t y_stride,
-                                uint32_t n_tokens, uint32_t row0) {
+                                uint32_t n_tokens, uint32_t row0, uint32_t tokens) {
     const PushGemm push{rows, k, row0, x_base, x_stride, y_base, y_stride, n_tokens};
-    dev->sequence_dispatch(gemm(kind, k), {&w, &x, &y}, &push, sizeof(push), rows);
+    dev->sequence_dispatch(gemm(kind, k, tokens), {&w, &x, &y}, &push, sizeof(push), rows);
 }
 
 void Gemma4Model::Impl::mv_rows(const Mat& m, const Buffer& x, Buffer& y, uint32_t rows, uint32_t x_base,
                                 uint32_t x_stride, uint32_t y_base, uint32_t y_stride, uint32_t n_tokens,
-                                uint32_t row0) {
-    mv_rows(m.device, m.kind, m.k, x, y, rows, x_base, x_stride, y_base, y_stride, n_tokens, row0);
+                                uint32_t row0, uint32_t tokens) {
+    mv_rows(m.device, m.kind, m.k, x, y, rows, x_base, x_stride, y_base, y_stride, n_tokens, row0, tokens);
 }
 
 void Gemma4Model::Impl::rms(const Buffer& x, const Buffer& w, Buffer& y) {
@@ -1517,11 +1541,14 @@ void Gemma4Model::Impl::expert_group(const Layer& L, const Buffer& gu, uint32_t 
                                      uint32_t down_row0, uint32_t first_row, uint32_t count) {
     const uint32_t x_base = first_row * n_embd;
     const uint32_t y_base = first_row * e_ff;
-    mv_rows(gu, L.gu.kind, L.gu.k, xc, gc, e_ff, x_base, n_embd, y_base, e_ff, count, gu_row0);
-    mv_rows(gu, L.gu.kind, L.gu.k, xc, uc, e_ff, x_base, n_embd, y_base, e_ff, count, gu_row0 + e_ff);
+    // The experts' compact rows keep the W1 group of 8: their row count per expert is small and Q5_0's shader is
+    // not part of the dense token-group experiment.
+    mv_rows(gu, L.gu.kind, L.gu.k, xc, gc, e_ff, x_base, n_embd, y_base, e_ff, count, gu_row0, 8);
+    mv_rows(gu, L.gu.kind, L.gu.k, xc, uc, e_ff, x_base, n_embd, y_base, e_ff, count, gu_row0 + e_ff, 8);
     const PushGegluRows geglu{count * e_ff, y_base};
     dev->sequence_dispatch(kn_geglu_rows, {&gc, &uc, &hc}, &geglu, sizeof(geglu), (count * e_ff + 255) / 256);
-    mv_rows(down, L.down.kind, L.down.k, hc, yc, n_embd, y_base, e_ff, first_row * n_embd, n_embd, count, down_row0);
+    mv_rows(down, L.down.kind, L.down.k, hc, yc, n_embd, y_base, e_ff, first_row * n_embd, n_embd, count, down_row0,
+            8);
 }
 
 // The host half of a staging round: one expert's gate/up and down slices into the persistent arena, from the host
@@ -2009,6 +2036,11 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     // kBatchRowsMax it is clamped, because the ring is window + capacity and every batched call's own rows must fit
     // in it.
     m.rows_ = params.prompt_batch;
+    m.dense_tokens_ = params.dense_tokens;
+    if (m.dense_tokens_ < 1 || m.dense_tokens_ > 32) {
+        throw std::runtime_error("gemma4: --dense-tokens " + std::to_string(m.dense_tokens_) +
+                                 " is outside 1..32 (the grouped GEMM's token accumulator group)");
+    }
     if (m.rows_ != 0 && m.rows_ < kBatchThreshold) {
         throw std::runtime_error("gemma4: --prompt-batch " + std::to_string(m.rows_) + " is below the " +
                                  std::to_string(kBatchThreshold) +
@@ -3129,6 +3161,62 @@ Gemma4DraftTarget Gemma4Model::Impl::draft_target() {
 }
 
 Gemma4DraftTarget Gemma4Model::draft_target() const { return impl_->draft_target(); }
+
+void Gemma4Model::dense_bench(uint32_t n) {
+    Impl& m = *impl_;
+    if (m.rows_ == 0) {
+        throw std::logic_error("gemma4: dense_bench needs --prompt-batch (the grouped GEMM's buffers)");
+    }
+    if (n == 0 || n > m.rows_) {
+        throw std::logic_error("gemma4: dense_bench takes 1.." + std::to_string(m.rows_) + " rows, not " +
+                               std::to_string(n));
+    }
+    const Layer& L = m.stack.front();
+    struct Item {
+        const char* name;
+        const Mat* w;
+        const Buffer* x;
+        Buffer* y;
+        uint32_t x_stride;
+        uint32_t y_stride;
+    };
+    const Item items[] = {
+        {"Q", &L.attn_q, &m.xnb, &m.qb, m.n_embd, L.hq},
+        {"K", &L.attn_k, &m.xnb, &m.krawb, m.n_embd, L.kvl},
+        {"V", L.swa ? &L.attn_v : nullptr, &m.xnb, &m.vrawb, m.n_embd, L.kvl},
+        {"O", &L.attn_output, &m.attb, &m.aob, L.hq, m.n_embd},
+        {"FFN gate", &L.ffn_gate, &m.xnb, &m.gb, m.n_embd, m.n_ff},
+        {"FFN up", &L.ffn_up, &m.xnb, &m.ub, m.n_embd, m.n_ff},
+        {"FFN down", &L.ffn_down, &m.hb, &m.mlpb, m.n_ff, m.n_embd},
+        {"router", &L.ffn_gate_inp, &m.rinb, &m.router_logitsb, m.n_embd, m.n_expert},
+    };
+    std::fprintf(stderr, "dense bench: n=%u, dense_tokens=%u (Q6_K capped at 8), layer 0\n", n, m.dense_tokens_);
+    for (const Item& it : items) {
+        if (it.w == nullptr || it.w->rows == 0) continue;
+        const auto run = [&] {
+            m.dev->sequence_begin();
+            m.mv_rows(*it.w, *it.x, *it.y, it.w->rows, 0, it.x_stride, 0, it.y_stride, n);
+            m.dev->sequence_end();
+        };
+        run();   // warm the pipeline and the row's caches
+        double best = 1e30;
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            run();
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            best = std::min(best, seconds);
+        }
+        const double weight_bytes = static_cast<double>(it.w->rows) * it.w->row_bytes;
+        const double total_bytes =
+            weight_bytes + static_cast<double>(n) * it.w->k * sizeof(float) + static_cast<double>(n) * it.w->rows * sizeof(float);
+        std::fprintf(stderr,
+                     "dense bench: %-8s %4u x %4u %-5s g=%-2u: %7.2f ms, weight %7.2f MB (%6.1f GB/s), total %7.2f "
+                     "MB (%6.1f GB/s), %u WGs\n",
+                     it.name, it.w->rows, it.w->k, kind_name(it.w->kind), m.gemm_tokens(it.w->kind), best * 1000.0,
+                     weight_bytes / (1024.0 * 1024.0), weight_bytes / best / 1e9,
+                     total_bytes / (1024.0 * 1024.0), total_bytes / best / 1e9, it.w->rows);
+    }
+}
 
 void Gemma4Model::forward(int32_t token, uint32_t pos) { impl_->forward(token, pos); }
 

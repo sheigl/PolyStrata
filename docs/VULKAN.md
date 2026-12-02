@@ -443,6 +443,61 @@ pass - a full-layer query's output is unchanged when every later row is set to 1
 unchanged when the rows below its window are. The runner's greedy text is byte-identical to the serial path on a
 312-token prompt at chunks of 32 and 256 and, with the ids, on a 903-token prompt at 256.
 
+### Dense grouped GEMM: the token group (workstream D)
+
+The batched prompt's dense projections (front Q/K/V, output O, FFN gate/up/down and the router) are the W1 grouped
+GEMMs: one workgroup a weight row, 64 threads, the row staged in shared memory and the tokens accumulated in a
+register group.  The group was fixed at 8; the shader's `TOKENS` is now a specialization constant, and the model uses
+**32 for Q4_K/Q8_0/F32 and 8 for Q6_K** (`--dense-tokens` overrides; the Q6_K cap came from the measurement below).
+The batch path is opt-in; the serial path never uses the grouped GEMM, so the default non-batch output is unchanged.
+
+`strata_vulkan_gemma4_run --dense-bench 256` times each shape on the loaded layer 0 with the real weights and the
+real pipelines.  The kernel is **instruction-bound, not bandwidth-bound**: the weight traffic is only 0.2-2.6 GB/s
+against the card's much larger VRAM bandwidth, and the group reduces the per-group scale decode and barrier
+reduction.  Xeon Silver 4210 + RX 580, 2026-12-02:
+
+| Shape (n=256) | Group 8 | Chosen (32; Q6_K 8) | Speedup | Weight GB/s (chosen) |
+| --- | ---: | ---: | ---: | ---: |
+| Q 4096x2816 Q4_K | 32.52 ms | 22.52 ms | 1.44x | 0.28 |
+| K 2048x2816 Q4_K | 16.10 | 11.10 | 1.45x | 0.28 |
+| V 2048x2816 Q6_K | 8.61 | 8.53 | 1.01x (group 8) | 0.53 |
+| O 2816x4096 Q4_K | 37.33 | 18.68 | 2.00x | 0.33 |
+| FFN gate 2112x2816 Q4_K | 16.59 | 11.35 | 1.46x | 0.28 |
+| FFN up 2112x2816 Q4_K | 16.54 | 11.38 | 1.45x | 0.28 |
+| FFN down 2816x2112 Q8_0 | 30.04 | 29.30 | 1.03x | 0.21 |
+| router 128x2816 F32 | 1.56 | 1.52 | 1.03x | 0.91 |
+| **per layer** | **159.3 ms** | **114.4 ms** | **1.39x** | |
+
+At n=32 the per-layer sum is 19.51 -> 15.32 ms (1.27x); Q4_K O gains 1.75x, the Q6_K V is flat at group 8 and 1.8x
+**slower** at group 32 (1.32/1.37/2.37 ms at groups 8/16/32; n=256: 8.61/11.57/22.07), which is why Q6_K is capped.  A
+group 16 for everything is 146.6 ms/layer at n=256, worse than the per-kind 32 choice (114.4).  The per-shape times
+are one run on the shared card: an independent re-run measured Q 30.03, K 13.11, V 10.51, O 57.91, gate 11.45, up
+11.44, down 131.86 and router 2.18 ms (O/down 3-4.5x slower under contention while Q/K/gate/up/V stayed close), so the
+per-shape magnitudes are not stable there; the direction (group 32 helps the dense, the experts now dominate) is.  The
+end-to-end prompt gains below are that same implementer run.
+
+Prompt, 1,022 tokens, `--temp 0 --ignore-eos`, 32 CPU threads (CPU-miss profiles) and the all-GPU batch:
+
+| Arm | Before (group 8) | After | Gain |
+| --- | ---: | ---: | ---: |
+| CPU batch 256, same-prompt | 42.94 s (23.80 tok/s) | **37.24 s (27.44)** | +15.3% |
+| CPU batch 256, cross-prompt | 58.56 s (17.45) | **52.12 s (19.61)** | +12.4% |
+| CPU batch 32, same-prompt | 53.67 s (19.04) | **49.78 s (20.53)** | +7.8% |
+| CPU batch 32, cross-prompt | 75.08 s (13.61) | **70.90 s (14.41)** | +5.9% |
+| all-GPU batch 256 | 76.07 s (13.44) | **69.49 s (14.71)** | +9.5% |
+
+The dense phases at batch 256 fall from front 7.62 / FFN 13.11 s to **5.97 / 8.23 s**; the phase-table per-layer
+dense GEMMs are 19.1 -> 13.7 s.  The generated ids are identical before/after and CPU vs all-GPU at 1,022 tokens; the
+six-prompt batch test and the 128/64 serial ids pass; the default and CPU-mode text goldens are 4/4.  `ctest` with
+model+mmproj is **25 of 28 passed** (the draft and two spec checks skipped without STRATA_VK_DRAFT), 1043.18 s; the
+batch test 348 s, the parity check 492 s.
+
+The remaining split after the change (CPU batch 256 same-prompt, 37.24 s): experts **21.37 s (57%)**, the dense
+front+FFN **14.20 s (38%)**, gather 4.12, attention 1.40, head 0.06, and the rest.  The next gain is the expert side
+(the CPU product and the resident GPU work), not another dense token group; a per-tile workgroup mapping or a
+vectorized decode inside the shader would be the dense follow-up if it is revisited.  VRAM is unchanged: the group
+only changes the shared reduction array and registers, no new buffer.
+
 ### fp16 KV cache (W2)
 
 `--kv fp16` (off by default: `fp32`) stores the key and value caches as packed **fp16 pairs**: each cache is a `uint`

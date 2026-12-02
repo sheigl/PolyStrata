@@ -98,6 +98,33 @@ all-GPU path and the four text goldens stay byte-identical throughout; every new
 MTP, vision) is opt-in until the measurement supports otherwise. The measured negative results (the W3 prefetch, the
 W4 batched verify, the all-GPU miss copies) stay in the docs as limits.
 
+### Workstream D status (implemented 2026-12-02, uncommitted, awaiting review)
+
+The grouped GEMMs' token group (`TOKENS`) is a specialization constant; the model uses **32 for Q4_K/Q8_0/F32 and 8
+for Q6_K** (`--dense-tokens` overrides; the serial path never uses the grouped GEMM).  The experts' compact grouped
+GEMMs keep the W1 group of 8 (the dense experiment only).  The Q6_K cap is measured: the V shape is 8.61/11.57/22.07
+ms at groups 8/16/32 (n=256) and 1.32/1.37/2.37 at n=32; a group 16 for everything is 146.6 ms/layer at n=256
+against the per-kind 32 choice's 114.4.
+
+Dense microbenchmark (`--dense-bench N`, layer 0, real weights, Xeon 4210 + RX 580, 2026-12-02), n=256: Q 32.52 ->
+22.52 ms (1.44x), K 16.10 -> 11.10 (1.45), V 8.61 -> 8.53 (1.01, group 8), O 37.33 -> 18.68 (2.00), gate 16.59 ->
+11.35 (1.46), up 16.54 -> 11.38 (1.45), down 30.04 -> 29.30 (1.03), router 1.56 -> 1.52 (1.03); per layer 159.3 ->
+114.4 ms (1.39x).  n=32: 19.51 -> 15.32 ms/layer (1.27x).  The per-shape times are one shared-card run; an
+independent re-run measured O 57.91 ms and down 131.86 ms under contention (Q/K/gate/up/V stayed close), so the
+per-shape magnitudes are not stable, while the group-32 direction is.  The weight bandwidth is only 0.2-2.6 GB/s: the kernel is
+instruction-bound, and the group cuts the per-group scale decode and barrier reduction; the larger group does not
+change any token's reduction order.
+
+Prompt, 1,022 tokens, `--temp 0 --ignore-eos`, 32 CPU threads: CPU batch 256 same 42.94 -> 37.24 s (23.80 -> 27.44
+tok/s), cross 58.56 -> 52.12 (17.45 -> 19.61); batch 32 same 53.67 -> 49.78 (19.04 -> 20.53), cross 75.08 -> 70.90
+(13.61 -> 14.41); all-GPU batch 256 76.07 -> 69.49 s (13.44 -> 14.71).  The dense phases at batch 256 fall from
+front 7.62 / FFN 13.11 s to 5.97 / 8.23 s.  The before/after ids and CPU-vs-all-GPU ids match; the six-prompt batch
+test and 128/64 serial ids pass; default and CPU-mode text goldens 4/4.  `ctest` with model+mmproj: 25 passed, 3
+draft/spec checks skipped, 1043.18 s; batch test 348 s, parity 492 s.  Remaining split after the change (CPU batch
+256 same): experts **21.37 s (57%)**, dense front+FFN **14.20 s (38%)**, gather 4.12, attention 1.40, head 0.06.  The
+next gain is the expert side; a per-tile workgroup mapping or a vectorized decode inside the grouped shader would be
+the dense follow-up.  No VRAM change; the batch path is opt-in and the serial path is unchanged.
+
 ### Workstream C status (implemented 2026-12-02, uncommitted, awaiting review)
 
 `--cpu-experts` now runs with `--spec`; the target's verify rows (sequential `forward` or `verify_batch`) use the same
