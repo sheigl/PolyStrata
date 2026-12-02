@@ -30,14 +30,17 @@
 
 namespace strata::gpu {
 
+// A stream is its own in-order queue.  It is held by shared_ptr so device_synchronize() can drain a queue that is
+// alive at that moment even if another thread destroys the stream while the drain is running.
 struct StreamImpl {
-    std::unique_ptr<sycl::queue> q;
+    std::shared_ptr<sycl::queue> q;
     int device = 0;
 };
 
 struct EventImpl {
     sycl::event ev;
     std::chrono::steady_clock::time_point at;
+    int device = 0;   // the device the queue it was recorded on belongs to
     bool recorded = false;
 };
 
@@ -74,7 +77,6 @@ struct Runtime {
     std::unordered_map<void*, Alloc> allocs;
     void* staging = nullptr;                              // USM host scratch for non-USM copies
     size_t staging_bytes = 0;
-    int current = 0;
     bool ready = false;
     std::string last_error;
 };
@@ -82,6 +84,18 @@ struct Runtime {
 Runtime& rt() {
     static Runtime r;
     return r;
+}
+
+// The current device is per thread, as cudaSetDevice() is: the engine's worker threads (Engine::workers_, the
+// follow loop, and a multi-card read() thread per card) each pick the card their own work belongs to, and a global
+// here would send one thread's launches to another thread's card.
+thread_local int t_current = 0;
+
+/// t_current, kept inside the devices the runtime found (a thread that never called set_device() gets device 0)
+int current_device() {
+    const Runtime& r = rt();
+    if (t_current < 0 || (size_t) t_current >= r.devices.size()) return 0;
+    return t_current;
 }
 
 Error ensure() {
@@ -112,7 +126,7 @@ void note_failure(Error e) {
 
 sycl::queue& default_queue() {
     Runtime& r = rt();
-    return *r.queues[(size_t) r.current % r.queues.size()];
+    return *r.queues[(size_t) current_device() % r.queues.size()];
 }
 
 sycl::queue& queue_of(Stream s) {
@@ -137,6 +151,7 @@ void* staging_for(size_t n) {
 }
 
 Error do_copy(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s) {
+    (void) kind;   // the direction follows from which side of the copy is on the card; see below
     if (bytes == 0) return kSuccess;
     // a failed allocation upstream leaves a null here; saying so beats a memset/memcpy that faults
     if (!dst || !src) return fail(kErrorInvalidValue);
@@ -149,9 +164,17 @@ Error do_copy(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s)
             q.memcpy(dst, src, bytes);
             return kSuccess;
         }
+        if (!su && !du) {
+            // neither side is on the card: the CPU can do this itself, and no queue's order matters for it
+            std::memcpy(dst, src, bytes);
+            return kSuccess;
+        }
+        // Exactly one side is on the card, so the direction follows from which side that is: kCopyDefault means
+        // "whatever the pointers say", which is what cudaMemcpyAsync's callers mean by it.
         std::lock_guard<std::mutex> lock(r.mu);
         void* buf = staging_for(bytes);
-        if (kind == kDeviceToHost || (kind == kCopyDefault && du && !su)) {
+        if (!buf) return fail(kErrorMemoryAllocation);
+        if (su && !du) {
             q.memcpy(buf, src, bytes);
             q.wait();
             std::memcpy(dst, buf, bytes);
@@ -169,6 +192,12 @@ Error do_copy(void* dst, const void* src, size_t bytes, CopyKind kind, Stream s)
     }
 }
 
+// Intel's xe driver blitter times out (a "CAT error", and the device is lost) on a memset of many hundreds of
+// megabytes.  A compute kernel that writes eight zeros a work-item, in 256 MiB chunks, does the same job and never
+// reaches that limit; the odd tail of a chunk stays on the blitter, where it is a few bytes.
+constexpr size_t kMemsetChunk = 256ull << 20;
+constexpr size_t kMemsetChunkMin = 64ull << 20;
+
 Error do_memset(void* p, int value, size_t bytes, Stream s) {
     if (bytes == 0) return kSuccess;
     if (!p) return fail(kErrorInvalidValue);
@@ -176,7 +205,22 @@ Error do_memset(void* p, int value, size_t bytes, Stream s) {
     Runtime& r = rt();
     try {
         if (is_usm(p)) {
-            queue_of(s).memset(p, value, bytes);
+            sycl::queue& q = queue_of(s);
+            if (value == 0 && bytes >= kMemsetChunkMin && ((uintptr_t) p & 7u) == 0) {
+                for (size_t off = 0; off < bytes;) {
+                    const size_t take = std::min(bytes - off, kMemsetChunk);
+                    const size_t words = take / 8;
+                    if (words) {
+                        uint64_t* w = (uint64_t*) ((char*) p + off);
+                        q.parallel_for(sycl::range<1>(words), [w](sycl::id<1> id) { w[id[0]] = 0; });
+                    }
+                    const size_t tail = take - words * 8;
+                    if (tail) q.memset((char*) p + off + words * 8, 0, tail);
+                    off += take;
+                }
+            } else {
+                q.memset(p, value, bytes);
+            }
         } else {
             std::memset(p, value, bytes);
         }
@@ -237,7 +281,7 @@ const char* error_string(Error e) {
 Error get_device(int* dev) {
     if (!dev) return fail(kErrorInvalidValue);
     if (ensure() != kSuccess) return kErrorUnsupported;
-    *dev = rt().current;
+    *dev = current_device();
     return kSuccess;
 }
 
@@ -245,7 +289,7 @@ Error set_device(int dev) {
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
     if (dev < 0 || (size_t) dev >= r.devices.size()) return fail(kErrorInvalidValue);
-    r.current = dev;
+    t_current = dev;
     return kSuccess;
 }
 
@@ -258,15 +302,28 @@ Error device_count(int* n) {
 
 Error device_synchronize() {
     if (ensure() != kSuccess) return kErrorUnsupported;
+    Runtime& r = rt();
+    // cudaDeviceSynchronize drains every stream, and the host leans on that: free_device() and free_host() call it
+    // before handing memory back, and a queue left out of it means memory freed under a kernel that still reads it.
+    // The streams are copied out under the lock and waited on after it: a queue's wait() can take a long time, and
+    // stream_create() on another thread must not be kept out of the runtime for it.
+    std::vector<std::shared_ptr<sycl::queue>> streams;
+    {
+        std::lock_guard<std::mutex> lock(r.streams_mu);
+        streams.reserve(r.streams.size());
+        for (StreamImpl* s : r.streams)
+            if (s && s->q) streams.push_back(s->q);
+    }
     try {
-        for (auto& q : rt().queues) q->wait();
+        for (auto& q : r.queues) q->wait();
+        for (auto& q : streams) q->wait();
         return kSuccess;
     } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error mem_get_info(size_t* free_b, size_t* total_b) {
     if (ensure() != kSuccess) return kErrorUnsupported;
-    const sycl::device& d = rt().devices[(size_t) rt().current];
+    const sycl::device& d = rt().devices[(size_t) current_device()];
     const size_t total = d.get_info<sycl::info::device::global_mem_size>();
     if (total_b) *total_b = total;
     if (free_b) {
@@ -351,9 +408,10 @@ Error malloc_device_raw(void** p, size_t bytes) {
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
     try {
-        void* ptr = sycl::aligned_alloc_device(64, bytes ? bytes : 1, *r.queues[(size_t) r.current]);
+        const int dev = current_device();
+        void* ptr = sycl::aligned_alloc_device(64, bytes ? bytes : 1, *r.queues[(size_t) dev]);
         std::lock_guard<std::mutex> lock(r.mu);
-        r.allocs[ptr] = Alloc{bytes, r.current, sycl::usm::alloc::device};
+        r.allocs[ptr] = Alloc{bytes, dev, sycl::usm::alloc::device};
         *p = ptr;
         return kSuccess;
     } catch (const sycl::exception& e) {
@@ -386,7 +444,7 @@ Error host_alloc_raw(void** p, size_t bytes, unsigned) {
     try {
         void* ptr = sycl::aligned_alloc_host(64, bytes ? bytes : 1, *r.context);
         std::lock_guard<std::mutex> lock(r.mu);
-        r.allocs[ptr] = Alloc{bytes, r.current, sycl::usm::alloc::host};
+        r.allocs[ptr] = Alloc{bytes, current_device(), sycl::usm::alloc::host};
         *p = ptr;
         return kSuccess;
     } catch (const sycl::exception& e) {
@@ -431,6 +489,12 @@ Error memset_device(void* p, int value, size_t bytes) { return do_memset(p, valu
 Error memset_async(void* p, int value, size_t bytes, Stream s) { return do_memset(p, value, bytes, s); }
 
 Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind k) {
+    // A synchronous copy waits for the card, and in CUDA it gets that for free: the legacy default stream it runs on
+    // is ordered against the device's other work.  SYCL queues carry no such relation to each other, so a copy on the
+    // default queue reads a buffer a user stream has queued writes to and has not run yet.  Draining first is what
+    // cudaMemcpy means; cudaMemcpy2D() in sycl_compat/cuda_runtime.h pre-drains for the same reason.
+    const Error pre = device_synchronize();
+    if (pre != kSuccess) return pre;
     const Error e = do_copy(dst, src, bytes, k, nullptr);
     if (e != kSuccess) return e;
     return device_synchronize();
@@ -458,15 +522,21 @@ Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, 
     return kSuccess;
 }
 
-Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream) {
+Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s) {
+    if (bytes == 0) return kSuccess;
+    if (!dst || !src) return fail(kErrorInvalidValue);
     if (ensure() != kSuccess) return kErrorUnsupported;
-    const int n = (int) rt().devices.size();
+    Runtime& r = rt();
+    const int n = (int) r.devices.size();
     if (dst_dev < 0 || src_dev < 0 || dst_dev >= n || src_dev >= n) return fail(kErrorInvalidValue);
     try {
-        // every device shares one context, so the destination's queue can read the source pointer
-        rt().queues[(size_t) dst_dev]->memcpy(dst, src, bytes);
+        // every device shares one context, so the destination's queue can read the source pointer.  With a stream
+        // the copy goes on it, as cudaMemcpyPeerAsync does: on the default queue it would jump the stream's own
+        // work, and a caller that writes the source on that stream has not finished writing it.
+        if (s) queue_of(s).memcpy(dst, src, bytes);
+        else r.queues[(size_t) dst_dev]->memcpy(dst, src, bytes);
         return kSuccess;
-    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { r.last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 // ---- streams, events
@@ -477,8 +547,9 @@ Error stream_create(Stream* s, unsigned) {
     if (ensure() != kSuccess) return kErrorUnsupported;
     Runtime& r = rt();
     try {
-        auto q = std::make_unique<sycl::queue>(*r.context, r.devices[(size_t) r.current], sycl::property::queue::in_order{});
-        auto* impl = new StreamImpl{std::move(q), r.current};
+        const int dev = current_device();
+        auto q = std::make_shared<sycl::queue>(*r.context, r.devices[(size_t) dev], sycl::property::queue::in_order{});
+        auto* impl = new StreamImpl{q, dev};
         {
             std::lock_guard<std::mutex> lock(r.streams_mu);
             r.streams.push_back(impl);
@@ -522,13 +593,24 @@ Error stream_query(Stream s) {
 Error stream_wait_event(Stream s, Event e, unsigned) {
     if (ensure() != kSuccess) return kErrorUnsupported;
     if (!e || !e->recorded) return kSuccess;
+    Runtime& r = rt();
     try {
-        // cudaStreamWaitEvent orders the stream's next work after the event.  A barrier dependency expressed that, but
-        // the engine lost the device when two streams were ordered that way; waiting here instead is the correct
-        // order at the cost of the host (and the overlap) - to be replaced once the failure is understood.
+        // cudaStreamWaitEvent orders the stream's next work after the event and leaves the host alone.  A barrier
+        // with the event as its dependency is exactly that, so a fork/join on one card costs no host time.  Where
+        // the driver will not take one - a dependency across two devices is the case - fall back to the host wait,
+        // which is the same order at the cost of the overlap.
+        queue_of(s).ext_oneapi_submit_barrier({e->ev});
+        return kSuccess;
+    } catch (const sycl::exception& exc) {
+        char note[256];
+        std::snprintf(note, sizeof(note), "barrier on the event of device %d refused on device %d: %s", e->device,
+                      s ? s->device : current_device(), exc.what());
+        r.last_error = note;
+    }
+    try {
         e->ev.wait();
         return kSuccess;
-    } catch (const sycl::exception& exc) { rt().last_error = exc.what(); return fail(kErrorLaunchFailure); }
+    } catch (const sycl::exception& exc) { r.last_error = exc.what(); return fail(kErrorLaunchFailure); }
 }
 
 Error launch_host_func(Stream s, HostFn fn, void* arg) {
@@ -558,6 +640,7 @@ Error event_record(Event e, Stream s) {
         sycl::queue& q = queue_of(s);
         // a barrier is complete once the work submitted before it on this queue is
         e->at = std::chrono::steady_clock::now();
+        e->device = s ? s->device : current_device();
         e->ev = q.ext_oneapi_submit_barrier();
         e->recorded = true;
         return kSuccess;

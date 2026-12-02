@@ -25,7 +25,7 @@
 #include <sycl/sycl.hpp>
 
 #include <cmath>
-#include <cstring>   // std::memset for the zero sink
+#include <cstring>   // std::memcpy for the pointer arrays a fused launch takes
 #include <stdexcept>
 
 namespace strata::poly {
@@ -489,19 +489,13 @@ void ink_attend(const InkAttn& a, void* stream) {
     const bool use_bias = a.r && a.sink && a.rel_bias && a.n_rel > 0 && a.extent > 0;
     // The sink's own softmax term has score 0 (Engine passes zeros_ for it): a.sink is *subtracted* from every score
     // by the bias, so the denominator must carry exp(0 - max) as well.  Without it the weights are 1/(1+exp(sink-max))
-    // of the right size too large - a factor of about 500 on layer 0's first head.
-    float* zero_sink = nullptr;
-    if (use_bias && a.sink) {
-        if (gpu::host_alloc(&zero_sink, (size_t) a.n_head * sizeof(float), gpu::kHostAllocDefault) == gpu::kSuccess) {
-            std::memset(zero_sink, 0, (size_t) a.n_head * sizeof(float));
-        } else {
-            zero_sink = nullptr;
-        }
-    }
+    // of the right size too large - a factor of about 500 on layer 0's first head.  attend_batch() adds that term
+    // itself when a bias carries a sink and no `sinks` buffer is given: a buffer for a constant of n_head zeros costs
+    // a host allocation and two synchronisations on every layer, 48 times a token, and the free is a use-after-free
+    // the moment the runtime's device_synchronize() stops ignoring the streams.
     attend_batch(nullptr, a.q, a.keys, a.vals, a.pos, a.rows, a.score, a.score_n, nullptr, a.out, a.dim, a.n_head,
-                 a.n_kv, a.scale, stream, a.window, a.ring, false, {}, {}, nullptr, nullptr, 0, zero_sink, nullptr,
+                 a.n_kv, a.scale, stream, a.window, a.ring, false, {}, {}, nullptr, nullptr, 0, nullptr, nullptr,
                  use_bias ? &b : nullptr);
-    if (zero_sink) gpu::free_host(zero_sink);
     if (a.gate) {
         const size_t n = (size_t) a.rows * (size_t) a.n_head * (size_t) a.dim;
         sycl::queue& qd = q_of(stream);

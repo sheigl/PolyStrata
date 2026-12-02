@@ -200,7 +200,11 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     sycl::queue& q = q_of(stream);
     // one work-group of 32 a row, as a 1-D range: a sub-group is the fastest-varying dimension, and a 2-D local
     // range of (32, 1) would make it one work-item wide, so the shuffle below would never complete
-    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32), [=](sycl::nd_item<1> it) {
+    // The two sums are reduced over the work-group as ONE sub-group (the loops stride by 32), so a 16-lane sub-group
+    // would give each half of the group the mean of half the row.  The size of the sub-group is part of the kernel,
+    // not a build flag to lean on.
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 32, 32),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const int lane = (int) it.get_local_id(0);
         const size_t row = it.get_global_id(0) / 32;
         const sycl::sub_group sg = it.get_sub_group();
@@ -210,8 +214,8 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
             s += xr[i];
             ss += xr[i] * xr[i];
         }
-        s += sycl::reduce_over_group(sg, s, sycl::plus<float>());
-        ss += sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
         const float mean = s / (float) n;
         const float var = ss / (float) n - mean * mean;
         const float scale = 1.0f / sycl::sqrt(var + eps);

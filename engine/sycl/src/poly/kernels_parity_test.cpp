@@ -107,6 +107,29 @@ float h2f(uint16_t h) {
 
 }  // namespace
 
+/// attend_batch() launched with the bias on THIS function's own stack, which is gone the moment it returns.  The
+/// launch is asynchronous (nothing here sets STRATA_SYCL_SYNC), so the card runs after the frame is dead: a kernel
+/// that captured the pointer reads what scribble_stack() left there, and a kernel that took the struct by value
+/// does not care.  Both are called from main, so they share a frame.
+void launch_stack_bias(const float* q, const uint16_t* kc, const uint16_t* vc, int64_t pos, int rows, float* out,
+                       int dim, int n_head, int kv_heads, float scale, int window, int ring, const float* r,
+                       const float* sink, const float* table, int n_rel, int extent, float* ml_out) {
+    AttnBias b;
+    b.r = r;
+    b.sink = sink;
+    b.table = table;
+    b.n_rel = n_rel;
+    b.extent = extent;
+    attend_batch(nullptr, q, kc, vc, pos, rows, nullptr, 0, nullptr, out, dim, n_head, kv_heads, scale, nullptr,
+                 window, ring, false, {}, {}, nullptr, nullptr, 0, nullptr, ml_out, &b);
+}
+
+/// Fills the stack frame this function occupies with a pattern no pointer and no float looks like.
+void scribble_stack() {
+    volatile char junk[4096];
+    for (auto& c : junk) c = 0x5A;
+}
+
 }  // namespace
 
 int main() {
@@ -204,6 +227,41 @@ int main() {
             }
         }
         check(worst < 2e-4, "rms_norm (n=1024, rows=5)", worst);
+    }
+
+    // ---- layer_norm: y = (x - mean) / sqrt(var + eps) * w + b.  A row's two sums are reduced ONCE: a
+    // reduce_over_group() added to a lane's own partial (s += reduce(s)) doubles the mean and squares nothing,
+    // which is a norm of the wrong size and this catches on the first row.
+    {
+        const int n = 257, rows = 3;   // not a multiple of 32: the lanes' shares of a row differ by one
+        std::vector<float> x((size_t) n * rows), w(n), b(n), y((size_t) n * rows, -1);
+        for (auto& v : x) v = ndist(rng);
+        for (auto& v : w) v = 0.5f + std::fabs(ndist(rng));
+        for (auto& v : b) v = ndist(rng);
+        const float eps = 1e-5f;
+        Dev<float> dx(x.size()), dw(w.size()), db(b.size()), dy(y.size());
+        dx.in(x);
+        dw.in(w);
+        db.in(b);
+        dy.in(y);
+        layer_norm(dx.get(), dw.get(), db.get(), dy.get(), n, rows, eps, nullptr);
+        dy.out(y);
+        double worst = 0;
+        for (int r = 0; r < rows; ++r) {
+            double s = 0, ss = 0;
+            for (int i = 0; i < n; ++i) {
+                const double v = x[(size_t) r * n + i];
+                s += v;
+                ss += v * v;
+            }
+            const double mean = s / n, var = ss / n - mean * mean;
+            const double scale = 1.0 / std::sqrt(var + eps);
+            for (int i = 0; i < n; ++i) {
+                const double ref = ((double) x[(size_t) r * n + i] - mean) * scale * w[i] + b[i];
+                worst = std::max(worst, std::fabs(ref - y[(size_t) r * n + i]) / (std::fabs(ref) + 1e-3));
+            }
+        }
+        check(worst < 2e-4, "layer_norm (n=257, rows=3)", worst);
     }
 
     // ---- moe_sum: acc += sum_k w * x
@@ -974,7 +1032,9 @@ int main() {
                 const int64_t lo = p >= 2 ? p - 2 + 1 : 0;
                 for (int h = 0; h < n_head; ++h) {
                     const int kvh = h / per;
-                    double mx = -1e300;
+                    // attend_batch() gives a bias that carries a sink its zero-score softmax term, with no `sinks`
+                    // buffer passed: the max is over the scores and that 0 together
+                    double mx = 0.0;
                     std::vector<double> sc;
                     for (int64_t j = lo; j <= p; ++j) {
                         const int64_t row_ = j % 8;
@@ -992,7 +1052,7 @@ int main() {
                         sc.push_back(sc_);
                         mx = std::max(mx, sc_);
                     }
-                    double sum = 0, acc[128] = {0};
+                    double sum = std::exp(0.0 - mx), acc[128] = {0};
                     size_t at = 0;
                     for (int64_t j = lo; j <= p; ++j, ++at) {
                         const int64_t row_ = j % 8;
@@ -1009,6 +1069,81 @@ int main() {
                 }
             }
             check(worst < 5e-3, "attend_batch 128-wide head with bias", worst);
+        }
+
+        // F: the bias on the caller's stack, whose frame is filled with junk between the launch and the card
+        // finishing, and no `sinks` buffer at all.  Two things are under test: the kernel takes the AttnBias by
+        // value (a captured pointer reads the scribbled frame and takes the device down), and a bias that carries
+        // a sink gets its zero-score softmax term from attend_batch() itself - the term Inkling 2's ink_attend()
+        // used to pay a host_alloc() and a free_host() a layer for, 48 times a token.
+        {
+            const float scale2 = 0.25f;
+            const int dim = 128, n_head = 2, kv_heads = 1, rows = 2, maxrow = 8, n_rel = 16, extent = 8;
+            const int width = kv_heads * dim;
+            std::vector<float> qv((size_t) rows * n_head * dim), rr((size_t) rows * n_head * n_rel),
+                sink((size_t) rows * n_head), table((size_t) extent * n_rel);
+            for (auto& v : qv) v = ndist(rng);
+            for (auto& v : rr) v = ndist(rng);
+            for (auto& v : sink) v = ndist(rng) * 0.5f;
+            for (auto& v : table) v = ndist(rng) * 0.2f;
+            std::vector<uint16_t> kc((size_t) maxrow * width), vc((size_t) maxrow * width);
+            for (auto& v : kc) v = f2h(ndist(rng));
+            for (auto& v : vc) v = f2h(ndist(rng));
+            std::vector<float> outv((size_t) rows * n_head * dim, -1), mlo((size_t) rows * n_head * 2, -1);
+            Dev<float> dq(qv.size()), dr(rr.size()), dsink(sink.size()), dtab(table.size()), dout(outv.size()),
+                dml(mlo.size());
+            Dev<uint16_t> dk(kc.size()), dv(vc.size());
+            dq.in(qv); dr.in(rr); dsink.in(sink); dtab.in(table); dk.in(kc); dv.in(vc); dout.in(outv); dml.in(mlo);
+
+            launch_stack_bias(dq.get(), dk.get(), dv.get(), 4, rows, dout.get(), dim, n_head, kv_heads, scale2, 0, 0,
+                              dr.get(), dsink.get(), dtab.get(), n_rel, extent, dml.get());
+            scribble_stack();
+            dout.out(outv);
+            dml.out(mlo);
+
+            const int per = n_head / kv_heads;
+            double worst = 0, worst_ml = 0;
+            for (int r = 0; r < rows; ++r) {
+                const int64_t p = 4 + r;
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / per;
+                    std::vector<double> sc;
+                    // the bias's sink has score 0, and that 0 joins the max the same way Inkling 2's zeros_ does
+                    double mx = 0.0;
+                    for (int64_t j = 0; j <= p; ++j) {
+                        double dot = 0;
+                        for (int i = 0; i < dim; ++i)
+                            dot += (double) qv[((size_t) r * n_head + h) * dim + i] *
+                                   h2f(kc[(size_t) j * width + (size_t) kvh * dim + i]);
+                        double add = 0;
+                        const int64_t dist = p - j;
+                        if (dist >= 0 && dist < extent)
+                            for (int i = 0; i < n_rel; ++i)
+                                add += (double) table[(size_t) dist * n_rel + i] *
+                                       rr[((size_t) r * n_head + h) * n_rel + i];
+                        const double s_ = dot * scale2 + add - sink[(size_t) r * n_head + h];
+                        sc.push_back(s_);
+                        mx = std::max(mx, s_);
+                    }
+                    double sum = std::exp(0.0 - mx), acc[128] = {0};
+                    for (size_t t = 0; t < sc.size(); ++t) {
+                        const double w = std::exp(sc[t] - mx);
+                        sum += w;
+                        for (int i = 0; i < dim; ++i)
+                            acc[i] += w * (double) h2f(vc[t * width + (size_t) kvh * dim + i]);
+                    }
+                    for (int i = 0; i < dim; ++i) {
+                        const double ref = acc[i] / sum;
+                        worst = std::max(worst, std::fabs(ref - outv[((size_t) r * n_head + h) * dim + i]) /
+                                                   (std::fabs(ref) + 1e-3));
+                    }
+                    const size_t mi = ((size_t) r * n_head + h) * 2;
+                    worst_ml = std::max(worst_ml, std::fabs(mx - mlo[mi]) / (std::fabs(mx) + 1e-3));
+                    worst_ml = std::max(worst_ml, std::fabs(sum - mlo[mi + 1]) / (std::fabs(sum) + 1e-3));
+                }
+            }
+            check(worst < 5e-3, "attend_batch stack AttnBias, implicit zero sink", worst);
+            check(worst_ml < 5e-3, "attend_batch ml_out carries the sink term", worst_ml);
         }
 
 
@@ -1081,6 +1216,241 @@ int main() {
                 worst = std::max(worst, std::fabs(acc - y[(size_t) c * n_out + r]) / (mag + 1e-6));
             }
         check(worst < 2e-5, "native_mmvq Q4_K (2 columns, 4 rows)", worst);
+    }
+
+    // ---- ink_attend: Inkling 2's attention, with the relative-position bias, the gate and the q8 tail, on a
+    // stream of its own.  Nothing here sets STRATA_SYCL_SYNC, so the launch is still in flight when the stream is
+    // destroyed and the buffers it reads are freed - which is only safe because the runtime's device_synchronize()
+    // drains every stream.  This is the path ink_attend() used to pay a host_alloc()/free_host() pair a layer for.
+    {
+        const int dim = 128, n_head = 2, n_kv = 1, rows = 1, maxrow = 8, n_rel = 16, extent = 8;
+        const int64_t pos = 4;
+        const float scale = 0.25f;
+        const int width = n_kv * dim;
+        std::vector<float> qv((size_t) rows * n_head * dim), rr((size_t) rows * n_head * n_rel),
+            sink((size_t) rows * n_head), table((size_t) extent * n_rel), gate((size_t) rows * n_head * dim);
+        std::vector<uint16_t> keys((size_t) maxrow * width), vals((size_t) maxrow * width);
+        for (auto& v : qv) v = ndist(rng);
+        for (auto& v : rr) v = ndist(rng);
+        for (auto& v : sink) v = ndist(rng) * 0.5f;
+        for (auto& v : table) v = ndist(rng) * 0.2f;
+        for (auto& v : gate) v = ndist(rng);
+        for (auto& v : keys) v = f2h(ndist(rng));
+        for (auto& v : vals) v = f2h(ndist(rng));
+
+        const int n = rows * n_head * dim;
+        const size_t q8bytes = (size_t) (n / 32) * 36;
+        std::vector<float> outv((size_t) n, -1);
+        std::vector<uint8_t> q8(q8bytes, 0xAA);
+        Dev<float> dq(qv.size()), dr(rr.size()), dsink(sink.size()), dtab(table.size()), dgate(gate.size()),
+            dout(outv.size());
+        Dev<uint16_t> dkeys(keys.size()), dvals(vals.size());
+        Dev<uint8_t> dq8(q8bytes);
+        dq.in(qv); dr.in(rr); dsink.in(sink); dtab.in(table); dgate.in(gate); dout.in(outv);
+        dkeys.in(keys); dvals.in(vals); dq8.in(q8);
+
+        InkAttn a;
+        a.q = dq.get();
+        a.r = dr.get();
+        a.sink = dsink.get();
+        a.keys = dkeys.get();
+        a.vals = dvals.get();
+        a.rel_bias = dtab.get();
+        a.gate = dgate.get();
+        a.q8 = dq8.get();
+        a.out = dout.get();
+        a.pos = pos;
+        a.rows = rows;
+        a.n_head = n_head;
+        a.n_kv = n_kv;
+        a.dim = dim;
+        a.n_rel = n_rel;
+        a.extent = extent;
+        a.scale = scale;
+
+        strata::gpu::Stream st = nullptr;
+        bool stream_ok = strata::gpu::stream_create(&st, 0) == strata::gpu::kSuccess && st;
+        check(stream_ok, "ink_attend async: stream_create");
+        if (stream_ok) {
+            ink_attend(a, st);
+            check(strata::gpu::stream_destroy(st) == strata::gpu::kSuccess,
+                  "ink_attend async: stream_destroy with the launch in flight");
+        }
+        dout.out(outv);
+        dq8.out(q8);
+
+        const int per = n_head / n_kv;
+        double worst = 0;
+        for (int h = 0; h < n_head; ++h) {
+            const int kvh = h / per;
+            std::vector<double> sc;
+            double mx = 0.0;   // the bias's zero-score sink
+            for (int64_t j = 0; j <= pos; ++j) {
+                double dot = 0;
+                for (int i = 0; i < dim; ++i)
+                    dot += (double) qv[(size_t) h * dim + i] * h2f(keys[(size_t) j * width + (size_t) kvh * dim + i]);
+                double add = 0;
+                const int64_t dist = pos - j;
+                if (dist >= 0 && dist < extent)
+                    for (int i = 0; i < n_rel; ++i)
+                        add += (double) table[(size_t) dist * n_rel + i] * rr[(size_t) h * n_rel + i];
+                const double s_ = dot * scale + add - sink[(size_t) h];
+                sc.push_back(s_);
+                mx = std::max(mx, s_);
+            }
+            double sum = std::exp(0.0 - mx), acc[128] = {0};
+            for (size_t t = 0; t < sc.size(); ++t) {
+                const double w = std::exp(sc[t] - mx);
+                sum += w;
+                for (int i = 0; i < dim; ++i)
+                    acc[i] += w * (double) h2f(vals[t * width + (size_t) kvh * dim + i]);
+            }
+            for (int i = 0; i < dim; ++i) {
+                const double gated = acc[i] / sum / (1.0 + std::exp(-(double) gate[(size_t) h * dim + i]));
+                worst = std::max(worst, std::fabs(gated - outv[(size_t) h * dim + i]) / (std::fabs(gated) + 1e-3));
+            }
+        }
+        check(worst < 5e-3, "ink_attend async: attention, bias, sink and gate", worst);
+
+        // the q8_1 tail, from the kernel's own float output: a reference recomputed in double differs in the last
+        // bit and would flip a code sitting on a rounding boundary
+        bool q8_ok = true;
+        for (int b = 0; b < n / 32; ++b) {
+            float amax = 0.0f, sum = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = std::max(amax, std::fabs(outv[(size_t) b * 32 + i]));
+                sum += outv[(size_t) b * 32 + i];
+            }
+            const float d = amax / 127.0f;
+            const uint8_t* blk = q8.data() + (size_t) b * 36;
+            uint16_t dh, sh;
+            std::memcpy(&dh, blk + 0, 2);
+            std::memcpy(&sh, blk + 2, 2);
+            if (dh != f2h(d)) q8_ok = false;
+            if (sh != f2h(sum)) q8_ok = false;
+            for (int i = 0; i < 32; ++i) {
+                int want = 0;
+                if (amax != 0.0f) {
+                    const float v = std::round(outv[(size_t) b * 32 + i] / d);
+                    want = (int) (v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v);
+                }
+                if ((int) (int8_t) blk[4 + i] != want) q8_ok = false;
+            }
+        }
+        check(q8_ok, "ink_attend async: q8_1 tail");
+    }
+
+    // ---- the runtime: a stream's work is the device's work.  device_synchronize() has to drain the streams it
+    // created, not only the default queues, because free_device() and free_host() call it before handing memory
+    // back.  All of it with no STRATA_SYCL_SYNC, exactly as the engine runs.
+    {
+        strata::gpu::Stream st = nullptr;
+        const bool have_stream = strata::gpu::stream_create(&st, 0) == strata::gpu::kSuccess && st;
+        check(have_stream, "runtime: stream_create");
+
+        // A 128 MiB zero fill on the stream: past the size Intel's xe blitter times out at, so it runs as a
+        // compute kernel in 256 MiB chunks, and big enough that the read-back below cannot win a race by luck.
+        const size_t big = (size_t) 128 << 20;
+        float* dbig = nullptr;
+        const bool got_big = strata::gpu::malloc_device(&dbig, big) == strata::gpu::kSuccess && dbig;
+        check(got_big, "runtime: malloc 128 MiB");
+        if (got_big && have_stream) {
+            bool filled = true;
+            for (size_t off = 0; off < big; off += (size_t) 4 << 20) {
+                const size_t take = std::min(big - off, (size_t) 4 << 20);
+                if (strata::gpu::memset_device((char*) dbig + off, 0xFF, take) != strata::gpu::kSuccess) filled = false;
+            }
+            filled = filled && strata::gpu::device_synchronize() == strata::gpu::kSuccess;
+            check(filled, "runtime: fill 128 MiB with 0xFF in 4 MiB chunks");
+            check(strata::gpu::memset_async(dbig, 0, big, st) == strata::gpu::kSuccess,
+                  "runtime: 128 MiB zero fill on a stream");
+            check(strata::gpu::device_synchronize() == strata::gpu::kSuccess,
+                  "runtime: device_synchronize drains the stream");
+            std::vector<uint8_t> head(64, 0xFF);
+            const bool read_back =
+                strata::gpu::memcpy_sync(head.data(), dbig, head.size(), strata::gpu::kDeviceToHost) ==
+                strata::gpu::kSuccess;
+            bool zeroed = read_back;
+            for (auto v : head)
+                if (v != 0) zeroed = false;
+            check(zeroed, "runtime: the stream's zero fill landed before the read");
+            // free_device() synchronises the device before it returns, and that now includes this stream
+            check(strata::gpu::free_device(dbig) == strata::gpu::kSuccess,
+                  "runtime: free_device after a stream wrote the buffer");
+        }
+
+        // kCopyDefault with plain host memory on one side: the direction follows the pointers.  Reversed, the
+        // host-to-device copy asked the card to read a host address, which takes the device down.
+        {
+            const int n = 1023;   // not a whole number of cache lines, so a short copy is exercised too
+            std::vector<float> src((size_t) n), back((size_t) n, -1.0f);
+            for (int i = 0; i < n; ++i) src[(size_t) i] = ndist(rng);
+            Dev<float> d((size_t) n);
+            const bool h2d = strata::gpu::memcpy_async(d.get(), src.data(), (size_t) n * sizeof(float),
+                                                       strata::gpu::kCopyDefault, nullptr) == strata::gpu::kSuccess;
+            const bool d2h = strata::gpu::memcpy_async(back.data(), d.get(), (size_t) n * sizeof(float),
+                                                       strata::gpu::kCopyDefault, nullptr) == strata::gpu::kSuccess;
+            strata::gpu::device_synchronize();
+            check(h2d && d2h, "runtime: kCopyDefault both ways return success");
+            check(src == back, "runtime: kCopyDefault host -> device -> host round-trip");
+        }
+
+        // A peer copy that honours the Stream it is handed, which is what cudaMemcpyPeerAsync promises: the copy is
+        // ordered after that stream's own work.  The test makes the SOURCE be written by the stream, behind a long
+        // kernel on it, and puts the reader of the DESTINATION on a different queue of the destination device,
+        // ordered after the stream by an event.  A copy that ignores its Stream - landing on the destination's
+        // default queue, as it used to - goes out on the copy engine at once, reads the source before the stream has
+        // written it, and the reader then sees 0, so dv ends at 0, not 9.  Nothing is timed: the order comes from
+        // which queue each piece of work sits on, and the stream's long kernel is what makes a bypass observable on
+        // a device whose queues the driver runs one at a time.
+        if (have_stream) {
+            const int n = 4;
+            const int block = 1 << 24;   // 16 Mi floats: 128 MiB of traffic, so the stream is busy for a while
+            float* dv = nullptr;         // the destination
+            float* dx = nullptr;         // the source, written by the stream
+            float* dthree = nullptr;     // 3.0, what the stream writes into the source
+            float* dslow = nullptr;      // the stream's long kernel
+            strata::gpu::Event ev = nullptr;
+            strata::gpu::Stream join = nullptr;
+            const bool got = strata::gpu::malloc_device(&dv, (size_t) n * sizeof(float)) == strata::gpu::kSuccess &&
+                             strata::gpu::malloc_device(&dx, (size_t) n * sizeof(float)) == strata::gpu::kSuccess &&
+                             strata::gpu::malloc_device(&dthree, (size_t) n * sizeof(float)) == strata::gpu::kSuccess &&
+                             strata::gpu::malloc_device(&dslow, (size_t) block * sizeof(float)) == strata::gpu::kSuccess &&
+                             strata::gpu::event_create(&ev, 0) == strata::gpu::kSuccess &&
+                             strata::gpu::stream_create(&join, 0) == strata::gpu::kSuccess && join;
+            check(got, "runtime: buffers, event and a second queue for the fork/join");
+            if (got) {
+                strata::gpu::memset_device(dv, 0, (size_t) n * sizeof(float));
+                strata::gpu::memset_device(dx, 0, (size_t) n * sizeof(float));
+                strata::gpu::memset_device(dslow, 0, (size_t) block * sizeof(float));
+                std::vector<float> three((size_t) n, 3.0f);
+                strata::gpu::memcpy_sync(dthree, three.data(), (size_t) n * sizeof(float), strata::gpu::kHostToDevice);
+                // the stream's work: a long kernel, and behind it the write that fills the source with 3.  The source
+                // holds 0 until that write runs, tens of microseconds before it a bypassing copy would read it.
+                axpy(dslow, 1.0f, dslow, block, true, st);            // the stream's long kernel
+                axpy(dthree, 1.0f, dx, n, false, st);                 // then dx = 3, on the same stream
+                bool ordered = strata::gpu::memcpy_peer_async(dv, 0, dx, 0, (size_t) n * sizeof(float), st) ==
+                               strata::gpu::kSuccess;
+                ordered = ordered && strata::gpu::event_record(ev, st) == strata::gpu::kSuccess;
+                ordered = ordered && strata::gpu::stream_wait_event(join, ev, 0) == strata::gpu::kSuccess;
+                check(ordered, "runtime: stream writes the source, peer copy on it, event, barrier on another queue");
+                axpy(dv, 2.0f, dv, n, true, join);   // dv += dv * 2, on the destination's second queue
+                strata::gpu::device_synchronize();
+                std::vector<float> gotv((size_t) n, -1.0f);
+                strata::gpu::memcpy_sync(gotv.data(), dv, (size_t) n * sizeof(float), strata::gpu::kDeviceToHost);
+                bool nine = true;
+                for (auto v : gotv)
+                    if (v != 9.0f) nine = false;
+                check(nine, "runtime: the copy ran on its stream, after the stream wrote its source");
+                strata::gpu::event_destroy(ev);
+                strata::gpu::free_device(dthree);
+                strata::gpu::free_device(dx);
+                strata::gpu::free_device(dslow);
+                strata::gpu::free_device(dv);
+                check(strata::gpu::stream_destroy(join) == strata::gpu::kSuccess, "runtime: stream_destroy(join)");
+            }
+        }
+        if (have_stream) check(strata::gpu::stream_destroy(st) == strata::gpu::kSuccess, "runtime: stream_destroy");
     }
 
     std::printf("%s\n", fails ? "FAILED" : "all passed");
