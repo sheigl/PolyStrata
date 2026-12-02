@@ -741,14 +741,21 @@ set(_poly_kernel_sources
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mmq.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_kernels.dp.cpp)
 
-add_library(strata_poly_sycl_kernels STATIC ${_poly_kernel_sources})
-target_include_directories(strata_poly_sycl_kernels PUBLIC ${_poly_sycl_includes})
-
 # STRATA_POLY_SYCL_MMVQ: link the strata kernel library's MMVQ / q8_1 kernels, which is what lets the engine keep
 # routed experts in VRAM (fill_expert_cache() skips every layer whose types native_mmvq_supported() refuses).  Off by
 # default: it changes the model path, and the first attempt at it crashed and took a card with it.  The target it
 # builds is a second binary, strata-poly-sycl-mmvq, so the verified one is never touched.
 option(STRATA_POLY_SYCL_MMVQ "link the MMVQ/q8_1 kernels into a second strata-poly binary (experimental)" OFF)
+
+# this tree's own MMVQ kernels (Q4_K and Q8_0 on dp4a, Q5_0 scalar).  Only where the strata kernel library is not
+# linked: that library defines native_mmvq and native_mmvq_slots too, and the two copies would collide at the link.
+if(NOT STRATA_POLY_SYCL_MMVQ)
+  list(APPEND _poly_kernel_sources ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/native_mmvq_poly.dp.cpp)
+endif()
+
+add_library(strata_poly_sycl_kernels STATIC ${_poly_kernel_sources})
+target_include_directories(strata_poly_sycl_kernels PUBLIC ${_poly_sycl_includes})
+
 if(STRATA_POLY_SYCL_MMVQ)
   add_library(strata_poly_sycl_kernels_mmvq STATIC ${_poly_kernel_sources})
   target_compile_definitions(strata_poly_sycl_kernels_mmvq PUBLIC STRATA_POLY_SYCL_MMVQ=1)

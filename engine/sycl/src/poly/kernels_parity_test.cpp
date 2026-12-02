@@ -14,6 +14,7 @@
 #include "strata/poly/kernels.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -129,6 +130,132 @@ void scribble_stack() {
     volatile char junk[4096];
     for (auto& c : junk) c = 0x5A;
 }
+
+// ---- the MMVQ checks: the host's answer in double, and the block builders the shapes need ------------------------
+//
+// The reference never calls the kernel and never reuses its decode: it reads the block bytes the way GGUF writes
+// them and does the arithmetic in double.  A product's error is measured against sum |w*x|, as everywhere in this
+// file, so a row whose terms nearly cancel is not blamed for the cancellation.
+
+namespace {
+
+/// One weight block's bytes.  flavor 0: random.  1: d and dmin zero, so the block is all zeros whatever the codes
+/// are.  2: every code at its maximum (0xFF: all nibbles 15, all Q8_0 codes at +127/-128).  3: every 6-bit scale and
+/// min byte zero - a kernel that reads the scales from the wrong offset reads qs there and gets a nonzero answer.
+void put_block(int type, uint8_t* blk, int flavor, std::mt19937& rng) {
+    std::uniform_int_distribution<int> byte(0, 255);
+    if (type == 12) {
+        const uint16_t d = flavor == 1 ? f2h(0.0f) : f2h(0.02f + 0.001f * (float) (byte(rng) % 50));
+        const uint16_t dm = flavor == 1 ? f2h(0.0f) : f2h(0.01f + 0.001f * (float) (byte(rng) % 50));
+        std::memcpy(blk + 0, &d, 2);
+        std::memcpy(blk + 2, &dm, 2);
+        for (int i = 4; i < 16; ++i) blk[i] = flavor == 3 ? 0 : (uint8_t) byte(rng) & 0x3F;
+        for (int i = 16; i < 144; ++i) blk[i] = flavor == 2 ? 0xFF : (uint8_t) byte(rng);
+    } else {
+        const uint16_t d = flavor == 1 ? f2h(0.0f) : f2h(0.02f + 0.001f * (float) (byte(rng) % 50));
+        std::memcpy(blk + 0, &d, 2);
+        for (int i = 2; i < 34; ++i) blk[i] = flavor == 2 ? (uint8_t) ((i & 1) ? 0x80 : 0x7F) : (uint8_t) byte(rng);
+    }
+}
+
+/// The host's own answer for one (row, column): every weight element and every activation element dequantized from
+/// its bytes in double, summed in double.  type 12 is Q4_K (256 values in 144 bytes), 8 is Q8_0 (32 in 34).
+void mmvq_ref(int type, const uint8_t* w, const uint8_t* xq, int n_in, int row, int col, double& acc, double& mag) {
+    const int bvals = type == 12 ? 256 : 32, bbytes = type == 12 ? 144 : 34;
+    const size_t row_bytes = (size_t) (n_in / bvals) * (size_t) bbytes;
+    const uint8_t* wr = w + (size_t) row * row_bytes;
+    const uint8_t* xb = xq + (size_t) col * (size_t) (n_in / 32) * 36;
+    acc = 0;
+    mag = 0;
+    for (int i = 0; i < n_in; ++i) {
+        double wv = 0;
+        if (type == 12) {
+            const uint8_t* blk = wr + (size_t) (i / 256) * 144;
+            const double d = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+            const double dmin = h2f((uint16_t) (blk[2] | (blk[3] << 8)));
+            const int t = i % 256, j = t / 64, l = t % 32;
+            const int is = 2 * j + (t % 64 >= 32 ? 1 : 0);
+            const uint8_t* q4 = blk + 4;
+            uint8_t sc, m;
+            if (is < 4) {
+                sc = q4[is] & 63;
+                m = q4[is + 4] & 63;
+            } else {
+                sc = (uint8_t) ((q4[is + 4] & 0xF) | ((q4[is - 4] >> 6) << 4));
+                m = (uint8_t) ((q4[is + 4] >> 4) | ((q4[is] >> 6) << 4));
+            }
+            const uint8_t* qs = blk + 16 + (size_t) j * 32;
+            const double code = (t % 64 < 32) ? (qs[l] & 0xF) : (qs[l] >> 4);
+            wv = d * sc * code - dmin * m;
+        } else {
+            const uint8_t* blk = wr + (size_t) (i / 32) * 34;
+            wv = (double) (int8_t) blk[2 + i % 32] * h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        }
+        const uint8_t* xblk = xb + (size_t) (i / 32) * 36;
+        const double xv = (double) (int8_t) xblk[4 + i % 32] * h2f((uint16_t) (xblk[0] | (xblk[1] << 8)));
+        acc += wv * xv;
+        mag += std::fabs(wv * xv);
+    }
+}
+
+/// Builds a weight matrix whose blocks cycle through the four flavors, so every row holds a d=0 block, an all-max
+/// block and an all-zero-scale block next to the random ones.
+std::vector<uint8_t> make_weights(int type, int n_in, int n_out, int woff) {
+    const int bvals = type == 12 ? 256 : 32, bbytes = type == 12 ? 144 : 34;
+    const size_t row_bytes = (size_t) (n_in / bvals) * (size_t) bbytes;
+    std::vector<uint8_t> w((size_t) woff + (size_t) n_out * row_bytes, 0xA5);
+    std::mt19937 wrng(1234 + 7 * n_out + n_in);
+    for (int r = 0; r < n_out; ++r)
+        for (int b = 0; b < n_in / bvals; ++b)
+            put_block(type, w.data() + woff + ((size_t) r * (size_t) (n_in / bvals) + b) * bbytes, (r + b) % 4,
+                      wrng);
+    return w;
+}
+
+/// ncols columns of activations, quantized into q8_1 by native_quantize_q8_1 - the kernel this file checks by hand
+/// above, so the activations here are the ones the engine really feeds the matvec.
+std::vector<uint8_t> quantize_cols(int n_in, int ncols) {
+    std::mt19937 xrng(555 + ncols);
+    std::normal_distribution<float> nd(0.0f, 2.5f);
+    std::vector<float> x((size_t) ncols * n_in);
+    for (auto& v : x) v = nd(xrng);
+    const size_t bytes = (size_t) ncols * (size_t) (n_in / 32) * 36;
+    std::vector<uint8_t> xq(bytes, 0);
+    Dev<float> dx(x.size());
+    Dev<uint8_t> dq(bytes);
+    dx.in(x);
+    dq.in(xq);
+    strata::kernels::native_quantize_q8_1(dx.get(), dq.get(), n_in, ncols, nullptr);
+    dq.out(xq);
+    return xq;
+}
+
+/// One native_mmvq case against mmvq_ref.  woff offsets the weight base: a Q4_K matrix at an offset that is not a
+/// multiple of 16 has to fall back to the scalar kernel and still be right.
+void mmvq_case(int type, int n_in, int n_out, int ncols, int woff, double tol, const char* what) {
+    const int bvals = type == 12 ? 256 : 32, bbytes = type == 12 ? 144 : 34;
+    const size_t row_bytes = (size_t) (n_in / bvals) * (size_t) bbytes;
+    const std::vector<uint8_t> w = make_weights(type, n_in, n_out, woff);
+    const std::vector<uint8_t> xq = quantize_cols(n_in, ncols);
+    std::vector<float> y((size_t) ncols * n_out, -12345.0f);
+    Dev<uint8_t> dw(w.size()), dxq(xq.size());
+    Dev<float> dy(y.size());
+    dw.in(w);
+    dxq.in(xq);
+    dy.in(y);
+    strata::kernels::native_mmvq(type, dw.get() + woff, dxq.get(), dy.get(), n_in, n_out, ncols, nullptr);
+    dy.out(y);
+    double worst = 0;
+    for (int c = 0; c < ncols; ++c)
+        for (int r = 0; r < n_out; ++r) {
+            double acc = 0, mag = 0;
+            mmvq_ref(type, w.data() + woff, xq.data(), n_in, r, c, acc, mag);
+            worst = std::max(worst, std::fabs(acc - y[(size_t) c * n_out + r]) / (mag + 1e-6));
+        }
+    check(worst < tol, what, worst);
+}
+
+}  // namespace
 
 }  // namespace
 
@@ -1190,32 +1317,277 @@ int main() {
         for (int c = 0; c < ncols; ++c)
             for (int r = 0; r < n_out; ++r) {
                 double acc = 0, mag = 0;
-                for (int i = 0; i < n_in; ++i) {
-                    const uint8_t* blk = w.data() + ((size_t) r * nsb + i / 256) * 144;
-                    const double d = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
-                    const double dmin = h2f((uint16_t) (blk[2] | (blk[3] << 8)));
-                    uint8_t sc, m;
-                    const int t = i % 256, j = t / 64, l = t % 32;
-                    const int is = 2 * j + (t % 64 >= 32 ? 1 : 0);
-                    const uint8_t* q4 = blk + 4;
-                    if (is < 4) {
-                        sc = q4[is] & 63;
-                        m = q4[is + 4] & 63;
-                    } else {
-                        sc = (uint8_t) ((q4[is + 4] & 0xF) | ((q4[is - 4] >> 6) << 4));
-                        m = (uint8_t) ((q4[is + 4] >> 4) | ((q4[is] >> 6) << 4));
-                    }
-                    const uint8_t* qs = blk + 16 + (size_t) j * 32;
-                    const double code = (t % 64 < 32) ? (qs[l] & 0xF) : (qs[l] >> 4);
-                    const double wv = d * sc * code - dmin * m;
-                    const uint8_t* xb = xq.data() + ((size_t) c * (n_in / 32) + i / 32) * 36;
-                    const double xv = (double) (int8_t) xb[4 + i % 32] * h2f((uint16_t) (xb[0] | (xb[1] << 8)));
-                    acc += wv * xv;
-                    mag += std::fabs(wv * xv);
-                }
+                mmvq_ref(12, w.data(), xq.data(), n_in, r, c, acc, mag);
                 worst = std::max(worst, std::fabs(acc - y[(size_t) c * n_out + r]) / (mag + 1e-6));
             }
         check(worst < 2e-5, "native_mmvq Q4_K (2 columns, 4 rows)", worst);
+    }
+
+    // ---- the dp4a row-dots at the widths this model really uses, with the tail rows and the hard blocks.
+    //
+    // Inkling 2's Q4_K tensors are all n_in = 2304 (9 whole super-blocks); n_in = 1152 is the experts' down
+    // projection, which is Q8_0 or Q5_0 because 1152 is not a whole number of 256-value super-blocks.  So Q4_K is
+    // checked at 2304 and at a second whole-super-block width, and the 1152 width is checked for Q8_0.
+    // n_out = 7 and 101 are not multiples of 4: the last work-group's spare rows must be skipped, not written.
+    mmvq_case(12, 2304, 7, 1, 0, 2e-5, "native_mmvq Q4_K (n_in=2304, n_out=7 tail, 1 col)");
+    mmvq_case(12, 2304, 101, 3, 0, 2e-5, "native_mmvq Q4_K (n_in=2304, n_out=101 tail, 3 cols)");
+    mmvq_case(12, 1280, 5, 1, 0, 2e-5, "native_mmvq Q4_K (n_in=1280, n_out=5, 1 col)");
+    mmvq_case(8, 2304, 7, 1, 0, 2e-5, "native_mmvq Q8_0 (n_in=2304, n_out=7 tail, 1 col)");
+    mmvq_case(8, 1152, 101, 3, 0, 2e-5, "native_mmvq Q8_0 (n_in=1152, n_out=101 tail, 3 cols)");
+    mmvq_case(8, 1152, 4, 1, 0, 2e-5, "native_mmvq Q8_0 (n_in=1152, n_out=4, 1 col)");
+
+    // an unaligned Q4_K base: the wide kernel's 16-byte load of qs[] cannot take it, and the guard has to route it
+    // to the scalar kernel with the same answer.  144 is a multiple of 16, so every row of the matrix is off by the
+    // same 3 bytes.
+    mmvq_case(12, 2304, 9, 2, 3, 2e-5, "native_mmvq Q4_K unaligned base (+3B, scalar path)");
+    {
+        // 1152 is not a whole number of 256-value super-blocks, so Q4_K has no answer for it: the contract throws
+        // rather than reading a partial block's bytes.  The engine's down projections at 1152 are Q8_0/Q5_0.
+        std::vector<uint8_t> w = make_weights(12, 256, 4, 0);
+        std::vector<uint8_t> xq = quantize_cols(256, 1);
+        std::vector<float> y(4, -1);
+        Dev<uint8_t> dw(w.size()), dxq(xq.size());
+        Dev<float> dy(y.size());
+        dw.in(w);
+        dxq.in(xq);
+        dy.in(y);
+        bool threw = false;
+        try {
+            strata::kernels::native_mmvq(12, dw.get(), dxq.get(), dy.get(), 1152, 4, 1, nullptr);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        strata::gpu::device_synchronize();
+        check(threw, "native_mmvq Q4_K rejects n_in=1152 (throws)");
+    }
+
+    {
+        // the same rejection through the slots entry point, which answers false instead of throwing
+        const int n_in = 1152, n_out = 4;
+        std::vector<uint8_t> w = make_weights(12, 256, n_out, 0);
+        std::vector<uint8_t> xq = quantize_cols(256, 1);
+        std::vector<float> y((size_t) n_out, -1);
+        Dev<uint8_t> dw(w.size()), dxq(xq.size());
+        Dev<float> dy(y.size());
+        dw.in(w);
+        dxq.in(xq);
+        dy.in(y);
+        strata::kernels::MmvqSlots s{};
+        s.w[0] = dw.get();
+        s.x[0] = dxq.get();
+        s.y[0] = dy.get();
+        check(!strata::kernels::native_mmvq_slots(12, s, 1, n_in, n_out, nullptr),
+              "native_mmvq_slots Q4_K rejects n_in=1152");
+        check(strata::kernels::native_mmvq_supported(12) && strata::kernels::native_mmvq_supported(8) &&
+                  strata::kernels::native_mmvq_supported(6),
+              "native_mmvq_supported: Q4_K, Q8_0, Q5_0");
+        check(!strata::kernels::native_mmvq_supported(14) && !strata::kernels::native_mmvq_supported(13) &&
+                  !strata::kernels::native_mmvq_supported(2) && !strata::kernels::native_mmvq_supported(20),
+              "native_mmvq_supported: not Q6_K, Q5_K, Q4_0, IQ4_NL (STORY-2B)");
+    }
+
+    // ---- native_mmvq_slots: count matrices of one type and shape, one launch.  The slot list repeats a matrix and
+    // leaves one out, so a kernel that derives the slot from the row - or the row from the slot - gets the wrong
+    // bytes.  n_out is not a multiple of 4, so the launch's last work-group is partly spare.
+    {
+        const int n_in = 1152, n_out = 6;   // Q8_0: 36 blocks a row
+        const int bbytes = 34;
+        const size_t row_bytes = (size_t) (n_in / 32) * bbytes;
+        const size_t mat_bytes = (size_t) n_out * row_bytes;
+        std::vector<uint8_t> w(3 * mat_bytes, 0xA5);
+        std::mt19937 wrng(4242);
+        for (int m = 0; m < 3; ++m)
+            for (int r = 0; r < n_out; ++r)
+                for (int b = 0; b < n_in / 32; ++b)
+                    put_block(8, w.data() + (size_t) m * mat_bytes + ((size_t) r * (size_t) (n_in / 32) + b) * bbytes,
+                              (m + r + b) % 4, wrng);
+        const int count = 4;                 // matrices 2, 0, 0, 1: one repeated, one never used
+        const int pick[4] = {2, 0, 0, 1};
+        const std::vector<uint8_t> xq = quantize_cols(n_in, count);
+        std::vector<float> y((size_t) count * n_out, -12345.0f);
+        Dev<uint8_t> dw(w.size()), dxq(xq.size());
+        Dev<float> dy(y.size());
+        dw.in(w);
+        dxq.in(xq);
+        dy.in(y);
+        strata::kernels::MmvqSlots s{};
+        for (int i = 0; i < count; ++i) {
+            s.w[i] = dw.get() + (size_t) pick[i] * mat_bytes;
+            s.x[i] = dxq.get() + (size_t) i * (size_t) (n_in / 32) * 36;
+            s.y[i] = dy.get() + (size_t) i * (size_t) n_out;
+        }
+        check(strata::kernels::native_mmvq_slots(8, s, count, n_in, n_out, nullptr), "native_mmvq_slots Q8_0 launches");
+        dy.out(y);
+        double worst = 0;
+        for (int i = 0; i < count; ++i)
+            for (int r = 0; r < n_out; ++r) {
+                double acc = 0, mag = 0;
+                mmvq_ref(8, w.data() + (size_t) pick[i] * mat_bytes, xq.data(), n_in, r, i, acc, mag);
+                worst = std::max(worst, std::fabs(acc - y[(size_t) i * n_out + r]) / (mag + 1e-6));
+            }
+        check(worst < 2e-5, "native_mmvq_slots Q8_0 (4 slots, row repeated)", worst);
+
+        // the same for Q4_K, and a count of 1, which the engine never asks for but the entry point takes
+        const int qn_in = 2304, qn_out = 5;
+        const size_t qrow_bytes = (size_t) (qn_in / 256) * 144;
+        const size_t qmat_bytes = (size_t) qn_out * qrow_bytes;
+        std::vector<uint8_t> qw = make_weights(12, qn_in, qn_out, 0);
+        const std::vector<uint8_t> qxq = quantize_cols(qn_in, 3);
+        std::vector<float> qy((size_t) 3 * qn_out, -12345.0f);
+        Dev<uint8_t> dqw(qw.size()), dqxq(qxq.size());
+        Dev<float> dqy(qy.size());
+        dqw.in(qw);
+        dqxq.in(qxq);
+        dqy.in(qy);
+        strata::kernels::MmvqSlots qs{};
+        const int qpick[3] = {0, 0, 0};
+        for (int i = 0; i < 3; ++i) {
+            qs.w[i] = dqw.get() + (size_t) qpick[i] * qmat_bytes;
+            qs.x[i] = dqxq.get() + (size_t) i * (size_t) (qn_in / 32) * 36;
+            qs.y[i] = dqy.get() + (size_t) i * (size_t) qn_out;
+        }
+        check(strata::kernels::native_mmvq_slots(12, qs, 3, qn_in, qn_out, nullptr),
+              "native_mmvq_slots Q4_K launches (3 slots, same matrix)");
+        dqy.out(qy);
+        worst = 0;
+        for (int i = 0; i < 3; ++i)
+            for (int r = 0; r < qn_out; ++r) {
+                double acc = 0, mag = 0;
+                mmvq_ref(12, qw.data(), qxq.data(), qn_in, r, i, acc, mag);
+                worst = std::max(worst, std::fabs(acc - qy[(size_t) i * qn_out + r]) / (mag + 1e-6));
+            }
+        check(worst < 2e-5, "native_mmvq_slots Q4_K (3 slots, same matrix, 3 columns)", worst);
+
+        strata::kernels::MmvqSlots one{};
+        one.w[0] = dqw.get();
+        one.x[0] = dqxq.get();
+        one.y[0] = dqy.get();
+        check(strata::kernels::native_mmvq_slots(12, one, 1, qn_in, qn_out, nullptr),
+              "native_mmvq_slots Q4_K count=1 launches");
+        dqy.out(qy);
+        worst = 0;
+        for (int r = 0; r < qn_out; ++r) {
+            double acc = 0, mag = 0;
+            mmvq_ref(12, qw.data(), qxq.data(), qn_in, r, 0, acc, mag);
+            worst = std::max(worst, std::fabs(acc - qy[r]) / (mag + 1e-6));
+        }
+        check(worst < 2e-5, "native_mmvq_slots Q4_K count=1", worst);
+    }
+
+    // ---- Q4_K bandwidth: the weight bytes the kernel reads divided by the time it takes.  The scalar row-dot the
+    // unaligned guard falls back to is timed the same way for the same bytes in the same run, so the pair is a
+    // same-run comparison rather than a number carried over from an older build.
+    {
+        const int n_in = 2304, n_out = 2048, ncols = 1;
+        const std::vector<uint8_t> w = make_weights(12, n_in, n_out, 16);
+        const std::vector<uint8_t> xq = quantize_cols(n_in, ncols);
+        std::vector<float> y((size_t) n_out, 0);
+        Dev<uint8_t> dw(w.size()), dxq(xq.size());
+        Dev<float> dy(y.size());
+        dw.in(w);
+        dxq.in(xq);
+        dy.in(y);
+        const double bytes = (double) ((size_t) n_out * (size_t) (n_in / 256) * 144);
+        auto bench = [&](int woff) {
+            for (int i = 0; i < 5; ++i)
+                strata::kernels::native_mmvq(12, dw.get() + woff, dxq.get(), dy.get(), n_in, n_out, ncols, nullptr);
+            strata::gpu::device_synchronize();
+            std::vector<double> runs;
+            for (int r = 0; r < 5; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 20; ++i)
+                    strata::kernels::native_mmvq(12, dw.get() + woff, dxq.get(), dy.get(), n_in, n_out, ncols,
+                                                 nullptr);
+                strata::gpu::device_synchronize();
+                const auto t1 = std::chrono::steady_clock::now();
+                const double s = std::chrono::duration<double>(t1 - t0).count() / 20.0;
+                runs.push_back(bytes / s / 1e9);
+            }
+            std::sort(runs.begin(), runs.end());
+            return runs[runs.size() / 2];
+        };
+        const double wide = bench(16);   // a 16-byte aligned base: the dp4a row-dot
+        const double slow = bench(19);   // 3 bytes off: the scalar row-dot, same bytes
+        std::printf("q4k dp4a: %.1f GB/s  (n_in=%d n_out=%d ncols=1, %.2f MiB of weights, median of 5x20)\n", wide,
+                    n_in, n_out, bytes / 1048576.0);
+        std::printf("q4k scalar (unaligned base): %.1f GB/s\n", slow);
+        std::fflush(stdout);
+        check(wide > 2.0 * slow, "q4k dp4a beats the scalar row-dot", wide / slow);
+
+        // The set above is 2.53 MiB and sits in the card's L2, so its number is not a memory-bandwidth figure.  The
+        // same row at 16384 rows is 21 MiB, past a B580's 16 MiB of L2: that one reads the weights from VRAM, which
+        // is what a decode step's cached experts do when they do not fit.
+        {
+            const int big_out = 16384;
+            const std::vector<uint8_t> bw = make_weights(12, n_in, big_out, 16);
+            std::vector<float> by((size_t) 8 * big_out, 0);   // room for the 8-column case timed below
+            Dev<uint8_t> dbw(bw.size());
+            Dev<float> dby(by.size());
+            dbw.in(bw);
+            dby.in(by);
+            const double bbytes2 = (double) ((size_t) big_out * (size_t) (n_in / 256) * 144);
+            auto bench2 = [&](int woff) {
+                for (int i = 0; i < 3; ++i)
+                    strata::kernels::native_mmvq(12, dbw.get() + woff, dxq.get(), dby.get(), n_in, big_out, ncols,
+                                                 nullptr);
+                strata::gpu::device_synchronize();
+                std::vector<double> runs;
+                for (int r = 0; r < 5; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 5; ++i)
+                        strata::kernels::native_mmvq(12, dbw.get() + woff, dxq.get(), dby.get(), n_in, big_out,
+                                                     ncols, nullptr);
+                    strata::gpu::device_synchronize();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const double s = std::chrono::duration<double>(t1 - t0).count() / 5.0;
+                    runs.push_back(bbytes2 / s / 1e9);
+                }
+                std::sort(runs.begin(), runs.end());
+                return runs[runs.size() / 2];
+            };
+            std::printf("q4k dp4a (21 MiB, past L2): %.1f GB/s\n", bench2(16));
+            std::fflush(stdout);
+
+            // The same set read ONCE for several activation columns in one launch.  The Q4_K row-dot keeps the decoded
+            // Q4KW (two int4 nibble sets, four scale products) plus one float accumulator per column in registers, so
+            // a launch has a register ceiling: at 8 columns it spills and every column costs MORE than it does on its
+            // own, which is why native_mmvq() chunks Q4_K at 4 columns and Q8_0 at 8.  What one column costs is the
+            // weight bytes over the time that column took - the launch reads the weights once for all of its columns -
+            // so a launch that keeps its registers lands at or above the one-column figure and one that spills lands
+            // far below it.  Measured on a B580 at this shape: 8 columns in one launch cost 3.4x what one column
+            // costs (0.29x the rate), chunked at 4 they cost 0.7x (1.4x the rate).  The factor is loose because
+            // driver noise moves these medians by a few percent.
+            const std::vector<uint8_t> bxq = quantize_cols(n_in, 8);
+            Dev<uint8_t> dbxq(bxq.size());
+            dbxq.in(bxq);
+            auto bench_cols = [&](int cols) {
+                for (int i = 0; i < 3; ++i)
+                    strata::kernels::native_mmvq(12, dbw.get() + 16, dbxq.get(), dby.get(), n_in, big_out, cols,
+                                                 nullptr);
+                strata::gpu::device_synchronize();
+                std::vector<double> runs;
+                for (int r = 0; r < 5; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 5; ++i)
+                        strata::kernels::native_mmvq(12, dbw.get() + 16, dbxq.get(), dby.get(), n_in, big_out, cols,
+                                                     nullptr);
+                    strata::gpu::device_synchronize();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const double s = std::chrono::duration<double>(t1 - t0).count() / 5.0;
+                    runs.push_back(bbytes2 / s / 1e9);
+                }
+                std::sort(runs.begin(), runs.end());
+                return runs[runs.size() / 2];   // weight bytes over the whole launch's time
+            };
+            const double c_one = bench_cols(1), c_four = bench_cols(4), c_eight = bench_cols(8);
+            const double per_one = c_one, per_four = 4.0 * c_four, per_eight = 8.0 * c_eight;
+            std::printf("q4k per-column: ncols=1 %.1f GB/s | ncols=4 %.1f GB/s (launch %.1f) | ncols=8 %.1f GB/s "
+                        "(launch %.1f)\n", per_one, per_four, c_four, per_eight, c_eight);
+            std::fflush(stdout);
+            check(per_four >= 0.4 * per_one, "q4k ncols=4 per column holds against ncols=1", per_four / per_one);
+            check(per_eight >= 0.4 * per_one, "q4k ncols=8 per column holds against ncols=1 (chunked at 4)",
+                  per_eight / per_one);
+        }
     }
 
     // ---- ink_attend: Inkling 2's attention, with the relative-position bias, the gate and the q8 tail, on a
