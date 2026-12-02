@@ -106,8 +106,9 @@ struct Gemma4Params {
     // The resident experts stay in the layer's device cache; a pick that is not resident is computed on the CPU from
     // the --expert-ram host preload, read-only, instead of being gathered and copied.  The device caches are filled
     // once at load (with `expert_profile`'s most used experts, or the first `slots` experts when there is no profile)
-    // and frozen: the tier never fills, evicts or copies an expert during a run.  It is the serial decode path (--prompt-batch 0) and needs the host preload; --spec and
-    // --prefetch-experts are refused rather than run through an all-GPU assumption.
+    // and frozen: the tier never fills, evicts or copies an expert during a run.  It runs serial decode, the batched
+    // prompt graph, and --spec (the target's verify rows use the same tier; the draft's step is unchanged).  It needs
+    // the host preload; --prefetch-experts is refused rather than run through an all-GPU assumption.
     bool cpu_experts = false;
     uint32_t cpu_threads = 0;   // the CPU product pool's threads; 0 uses the hardware's count
     std::string expert_profile;   // a profile (--dump-expert-use's format) for the resident set; empty: experts 0..slots-1

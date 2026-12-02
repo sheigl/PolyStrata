@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """spec_stop_check.py - a stop picked inside a speculative window must not feed a post-stop row.
 
-    python3 engine/vulkan/tools/spec_stop_check.py --runner PATH [--model MODEL.gguf] [--draft DRAFT.gguf]
+    python3 engine/vulkan/tools/spec_stop_check.py --runner PATH [--model MODEL.gguf] [--draft DRAFT.gguf] [--cpu-experts]
 
 W4B2-2: the chat arm's last window is `[101, 10979, 236888, 106]`; the target picks 106 (<turn|>) after the third
 row, and the draft's fourth guess is the same 106.  Before the fix the verify loop saw `window[3] == outv[2]` and
@@ -37,7 +37,7 @@ ROW_RE = re.compile(r"row-hash: pos (\d+) token (-?\d+) logits ([0-9a-f]{16}) hi
 WINDOW_RE = re.compile(r"spec: p (\d+) window (.*); outv (.*); accepted (\d+) of (\d+)")
 
 
-def run_arm(runner, model, draft, want_spec, workdir):
+def run_arm(runner, model, draft, want_spec, workdir, cpu_experts):
     """One chat arm; returns (ids, text, stderr, exit code)."""
     ids_path = os.path.join(workdir, "spec.ids" if want_spec else "plain.ids")
     text_path = os.path.join(workdir, "spec.txt" if want_spec else "plain.txt")
@@ -46,6 +46,8 @@ def run_arm(runner, model, draft, want_spec, workdir):
         "--expert-vram-mib", "4000", "--window-hashes",
         "--dump-ids", ids_path, "--dump-text", text_path,
     ]
+    if cpu_experts:
+        command.append("--cpu-experts")
     if want_spec:
         command += ["--spec", "3", "--draft-model", draft, "--draft-vocab", "0", "--spec-follow"]
     done = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -83,17 +85,19 @@ def main():
     parser.add_argument("--runner", default=DEFAULT_RUNNER)
     parser.add_argument("--model", default=os.environ.get("STRATA_VK_MODEL", ""))
     parser.add_argument("--draft", default=os.environ.get("STRATA_VK_DRAFT", ""))
+    parser.add_argument("--cpu-experts", action="store_true",
+                        help="run both arms with the CPU-miss expert tier")
     args = parser.parse_args()
     if not args.model or not args.draft:
         print("STRATA_VK_MODEL/STRATA_VK_DRAFT are not set: skipping the speculative stop check")
         return 77
 
     with tempfile.TemporaryDirectory(prefix="strata_spec_stop_") as workdir:
-        plain_ids, plain_text, plain_err, plain_rc = run_arm(args.runner, args.model, args.draft, False, workdir)
+        plain_ids, plain_text, plain_err, plain_rc = run_arm(args.runner, args.model, args.draft, False, workdir, args.cpu_experts)
         if plain_rc == 77:
             print("the runner has no usable Vulkan device: skipping the speculative stop check")
             return 77
-        spec_ids, spec_text, spec_err, spec_rc = run_arm(args.runner, args.model, args.draft, True, workdir)
+        spec_ids, spec_text, spec_err, spec_rc = run_arm(args.runner, args.model, args.draft, True, workdir, args.cpu_experts)
 
     if plain_rc != 0 or spec_rc != 0:
         print("FAILED: the arms exited %d (plain) and %d (spec)" % (plain_rc, spec_rc))

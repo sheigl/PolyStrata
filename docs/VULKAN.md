@@ -778,6 +778,43 @@ the batch compact shape and the batch-32 wall gain 10-19%.  The full `ctest` wit
 **27/27** (25 passed, 2 skipped), 1060.32 s (batch test 347 s, parity 514 s).  Remaining: an AVX2 kernel, a vectorized
 Q4_K/Q6_K dequantizer, and the dense FFN/front.
 
+#### MTP with the CPU-miss tier (workstream C)
+
+`--cpu-experts` now runs with `--spec`: the target's verify rows, sequential (`forward`) or batched
+(`verify_batch`), use the same CPU-miss tier; the draft's `step`, the accepted hidden/keep semantics, its 226 MiB
+reservation and the enlarged ring are unchanged.  The sequential verify stops at the first mismatch, so it forwards
+the same target rows as the plain decode; the batched verify writes all T rows, 11-12 more than the plain decode at
+64/128 tokens.  The CPU-computed extra experts are cheap, but the result is a measured negative/marginal:
+
+| Arm (Xeon 4210 + RX 580, 32 threads) | 64 tokens | 128 tokens | Acceptance | Verify | Draft | Cache |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| plain, no spec | 5.59 tok/s | 5.67 | - | - | - | 5368 MiB |
+| spec sequential | 5.17 | 5.13 | 78.6% / 88.5% | 11.68 / 23.59 s | 0.70 / 1.34 s | 5140 MiB |
+| plain, `--prompt-batch 32` | 5.31 | 4.98 | - | - | - | 5297 MiB |
+| spec batched | 4.86 | 5.19 | 78.6% / 88.5% | 12.66 / 23.49 s | 0.51 / 1.18 s | 5071 MiB |
+
+The sequential arm is 8-9% slower: the draft's 226 MiB shrinks the resident set (5140 vs 5368 MiB, +36 CPU misses a
+position), the draft steps add 0.70/1.34 s, and the verify forwards the same rows as plain.  The batched arm is 8.5%
+slower at 64 and 4.2% faster at 128 than the plain `--prompt-batch` arm (the batch graph's per-row dense/attention work
+is lower), but still slower than the plain serial decode.  The 32-token seed run is plain 6.39 vs sequential 5.36
+(62.5%).  The W4 all-GPU baselines remain 2.57 spec vs 2.55 plain sequential and 15-21% slower batched; llama.cpp's
+20.38 tok/s includes 68% accepted drafts.  Spec+CPU stays opt-in and is not claimed as a win.
+
+Phase table, 128 tokens: sequential spec 196 ms/position vs plain 176 ms (layer 37.8 vs 37.2, gather 8.4 vs 8.3,
+experts 122.0 vs 116.8, CPU products 113.6 vs 108.4 ms, head 7.8 vs 7.9, logits 8.8 vs 6.5, plus the draft 1.34 s).
+Batched 128: 139 positions at 176 ms (front 7.5, attention 7.6, ffn 13.7, gather 4.6, experts 119.9, CPU 112.9,
+head 5.7); the plain prompt-batch was 202 ms/position.  The draft + CPU-miss auto process held **7,845,388,288 bytes
+(7.31 GiB)**; the explicit 4000 MiB budget is 2058 + 4000 + 226 MiB (about 6.1 GiB), under the 7.5 GB ceiling.
+
+**The W4 matrix with the CPU tier** (explicit `--expert-vram-mib 4000`, so plain and spec share the resident set):
+the 64-token oracle (100% accepted) and corrupt 0/1/2 (0.0/31.6/56.5%) all have the plain decode's ids and text; the
+32-token `--window-hashes` traces match row for row (**31 rows, 0** logits/hidden/ring hash differences) for the oracle
+and all three corrupt arms.  The 1,107-token prompt at `--prompt-batch 32`: the oracle ring matches the plain ids and
+`--spec-no-ring` differs; `-n 3` and `--ctx 20` truncation match; the CPU stop check passes (44 rows, stop 106 at 44,
+ids 224 bytes); two oracle 32 runs are identical; the 128 and 300-token frozen runs match plain.  The new
+`strata_vulkan_spec_stop_check_cpu` runs the stop arm with `--cpu-experts`.  The full `ctest` with model+mmproj+draft
+is **28/28, 0 failed**, 1360.05 s; the draft test 136 s, the all-GPU stop check 91 s and the CPU stop check 82 s.
+
 The tier adds no expert VRAM. The serial decode's automatic-budget process held **7,842,304,000 bytes (7.30 GiB)**
 and its `--expert-vram-mib 4700` run **7,074,058,240 bytes (6.59 GiB)**. The batched prompt's automatic-budget process
 held **7,839,371,264 bytes (7.30 GiB)**: its own buffers are in the model's total (2,333 MiB at batch 256) and the CPU
@@ -798,13 +835,14 @@ the serial path for the batch test's 1, 31, 32, 33, 64 and 200-token prompts, an
 1,022-token prompt at batch 256 and 32. `ctest` with the model and the mmproj is **27/27** (25 passed, 2 draft/spec
 tests skipped), 1060.32 s: the batch test 347 s (including its CPU-batch and adaptive models) and
 `tools/cpu_experts_check.py` (128 greedy, 64 sampled, their adaptive variants, and the 1,022-token batch 256 prompt,
-writing and using a profile) 514 s. The earlier P3 flag fix re-ran the parity test with the explicit `--adaptive`
-invocation (613.92 s) before the SIMD change. The adaptive preload's forced-pick placement and
+writing and using a profile) 514 s. With the draft set, the same suite is **28/28** (all run), 1360.05 s, adding the
+draft test 136 s and the two stop checks 91/82 s; the earlier P3 flag fix re-ran the parity test with the explicit
+`--adaptive` invocation (613.92 s) before the SIMD change. The adaptive preload's forced-pick placement and
 the adaptive 128/64 ids are in those tests.
 
 **Limits.** The tier runs serial decode and a batched prompt's grouped MoE; a call below the batch threshold or a
-layer without a device cache uses the per-token form. `--prefetch-experts` and `--spec` are refused rather than run
-through an all-GPU assumption. The resident set is static during decode except for the optional post-prompt adaptive
+layer without a device cache uses the per-token form. `--prefetch-experts` is refused rather than run through an
+all-GPU assumption; `--spec` runs with the CPU tier (below). The resident set is static during decode except for the optional post-prompt adaptive
 preload; there is no evolving set inside a long generation and no two-pass prompt hot set. The static cross-prompt
 profile is the fair figure; the earlier same-prompt profile included the decode's own generated tokens and is an
 oracle, while `--cpu-adaptive` uses only the prompt's picks and does not pay at 64/128 tokens (above). CPU float arithmetic differs from the shaders, so a near-tie can flip; the tested prompts

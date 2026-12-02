@@ -1948,9 +1948,6 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
             throw std::runtime_error("gemma4: --cpu-experts does not use --prefetch-experts; the CPU misses need no "
                                      "expert prefetch");
         }
-        if (m.spec_rows_ != 0) {
-            throw std::runtime_error("gemma4: --cpu-experts does not use --spec; the speculative path is all-GPU");
-        }
         const int requested = static_cast<int>(params.cpu_threads);
         if (requested < 0 || requested > 128) {
             throw std::runtime_error("gemma4: --cpu-threads " + std::to_string(requested) +

@@ -66,7 +66,7 @@ python3 engine/vulkan/tools/cpu_experts_check.py --runner ./build-vulkan/strata_
 docs/VULKAN.md says what each is for.  `--cpu-experts` works for serial decode and for a batched prompt
 (`--prompt-batch`): the resident experts run on the card and the missing ones on the CPU, with the batch's input rows
 read back and the misses' outputs uploaded instead of the expert weights.  It needs the host preload and refuses
-`--prefetch-experts` and `--spec`.  `--cpu-threads 0` uses the hardware's count; 32 measured best on the 20-core,
+`--prefetch-experts`; `--spec` now runs with the CPU tier (the draft's reservation and the ring are unchanged).  `--cpu-threads 0` uses the hardware's count; 32 measured best on the 20-core,
 40-thread test box, so `--cpu-threads 32` is the value to try for a CPU-heavy prompt.  The CPU expert dots use an AVX-512 kernel when the
 CPU has it (16 float lanes, one weight row dequantized once for up to four compact rows) and the scalar fallback
 otherwise; no `-march=native` is needed.  `--cpu-adaptive` collects the

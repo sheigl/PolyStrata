@@ -98,6 +98,51 @@ all-GPU path and the four text goldens stay byte-identical throughout; every new
 MTP, vision) is opt-in until the measurement supports otherwise. The measured negative results (the W3 prefetch, the
 W4 batched verify, the all-GPU miss copies) stay in the docs as limits.
 
+### Workstream C status (implemented 2026-12-02, uncommitted, awaiting review)
+
+`--cpu-experts` now runs with `--spec`; the target's verify rows (sequential `forward` or `verify_batch`) use the same
+CPU-miss tier, the draft's step and the accepted hidden/keep semantics are unchanged, and the draft's 226 MiB
+reservation and the enlarged ring are kept.  The refusal is removed; the spec path remains opt-in.
+
+Measured on the Xeon 4210 + RX 580, 2026-12-02, prompt "The capital of France is", `--temp 0 --ignore-eos
+--cpu-threads 32`, 3 guesses:
+
+| Arm | 64 tokens | 128 tokens | Acceptance | Verify | Draft | Cache |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| plain, no spec | 5.59 tok/s | 5.67 | - | - | - | 5368 MiB |
+| spec sequential | 5.17 | 5.13 | 78.6% / 88.5% | 11.68 / 23.59 s | 0.70 / 1.34 s | 5140 MiB |
+| plain, `--prompt-batch 32` | 5.31 | 4.98 | - | - | - | 5297 MiB |
+| spec batched | 4.86 | 5.19 | 78.6% / 88.5% | 12.66 / 23.49 s | 0.51 / 1.18 s | 5071 MiB |
+
+The MTP does **not** pay with the CPU misses.  The sequential verify forwards the same target rows as the plain
+decode (it stops at the first mismatch), so the high acceptance buys no row saving; the draft's 226 MiB shrinks the
+target's resident set (5140 vs 5368 MiB) and adds 36 CPU misses a position, and the draft steps add 0.70/1.34 s: 64
+and 128 tokens are 8-9% slower.  The batched verify writes all T rows, 75/139 rows for 64/128 tokens (11-12 extra)
+against the plain prompt-batch's 63/127; the CPU-computed extra experts are cheap, and at 128 tokens the batched arm
+is 4.2% faster than the plain prompt-batch (5.19 vs 4.98) because the batch graph's per-row dense/attention work is
+lower, but it is still slower than the plain serial decode (5.67).  The 32-token seed run: plain 6.39 vs sequential
+5.36 (62.5% acceptance).  The W4 all-GPU baselines were 2.57 spec vs 2.55 plain sequential and 15-21% slower batched;
+llama.cpp's 20.38 tok/s includes 68% accepted drafts.  Spec+CPU remains opt-in and is not claimed as a win.
+
+The phase table (128 tokens): sequential spec 196 ms/position vs plain 176 ms: layer 37.8 vs 37.2, gather 8.4 vs 8.3,
+experts 122.0 vs 116.8 (CPU products 113.6 vs 108.4 ms), head 7.8 vs 7.9, logits 8.8 vs 6.5, plus the draft 1.34 s.
+Batched 128: 139 positions at 176 ms: front 7.5, attention 7.6, ffn 13.7, gather 4.6, experts 119.9 (CPU 112.9),
+head 5.7; the plain prompt-batch was 202 ms/position.  The draft + CPU-miss auto process held **7,845,388,288 bytes
+(7.31 GiB)**; the explicit 4000 MiB budget held 2058 + 4000 + 226 MiB (about 6.1 GiB).  The 7.5 GB ceiling is met.
+
+W4 matrix with the CPU tier (explicit `--expert-vram-mib 4000` to give plain and spec the same resident set): oracle
+64 tokens all accepted, corrupt 0/1/2 at 0.0/31.6/56.5% acceptance; every arm's ids and text match the plain decode.
+The 32-token `--window-hashes` traces match row for row: 31 rows, 0 logits/hidden/ring hash differences for the
+oracle and all three corrupt arms.  The 1107-token ring control at `--prompt-batch 32`: the oracle ring matches the
+plain ids and the `--spec-no-ring` negative differs.  `-n 3` and `--ctx 20` truncation match; the CPU stop check
+passes (44 rows, stop 106 at 44, ids 224 bytes); two oracle 32 runs have identical ids and rows; the 128 and 300-token
+frozen runs match the plain decode.  `ctest` with model+mmproj+draft is **28/28** (all run), 1360.05 s; the new
+`strata_vulkan_spec_stop_check_cpu` runs the stop check with `--cpu-experts` (82 s).
+
+Remaining: the draft's 226 MiB cache cost, the sequential verify's lack of extra-row savings, the batched verify's
+11-12 extra rows, the CPU share at the smaller cache, and no speed win.  Sampled acceptance and interactive
+speculative turns remain out of scope.
+
 ### Workstream B status (implemented 2026-12-02, uncommitted, awaiting review)
 
 The Q4_K/Q8_0/Q5_0/Q6_K expert dot has an AVX-512 kernel: one weight row is dequantized once into a 32/256-float
