@@ -2,12 +2,15 @@
 """cpu_experts_check.py - the CPU-miss expert tier's token ids against the all-GPU path's.
 
     python3 engine/vulkan/tools/cpu_experts_check.py --runner build-vulkan/strata_vulkan_gemma4_run
+    python3 engine/vulkan/tools/cpu_experts_check.py --runner ... --write-profile --adaptive
 
 The tier changes arithmetic (float products on the host where the card runs its matvec shaders), so the gate is the
-ids it generates, not raw logits (docs/VULKAN_NEXT.md §0.3).  For a 128-token greedy decode and a 64-token sampled
-one, and a ~1,000-token prompt through the grouped/batched path at --prompt-batch 256, the runner is started twice with
---dump-ids: once with the default all-GPU path and once with --cpu-experts.  The two id lists must be identical; a
-mismatch prints the first differing index and both sequences.
+ids it generates, not raw logits (docs/VULKAN_NEXT.md §0.3).  The base arms are a 128-token greedy decode, a
+64-token sampled decode, and a ~1,000-token prompt through the grouped/batched path at --prompt-batch 256.  With
+--adaptive two more arms run the same 128 greedy and 64 sampled decodes with --cpu-experts --cpu-adaptive, i.e. the
+runner collects the 6-token prompt's own picks and preloads the hot set before the decode.  Every arm starts the
+runner twice with --dump-ids: once with the default all-GPU path and once with --cpu-experts.  The two id lists must
+be identical; a mismatch prints the first differing index and both sequences.
 
 --write-profile sends the all-GPU greedy run's per-(layer, expert) counts (--dump-expert-use) to a temporary file and
 passes it to the CPU runs with --expert-profile, so the resident-set path is covered too.  Without it the CPU runs use
@@ -48,6 +51,9 @@ BATCH = {
     "prompt": LONG_PROMPT,
     "extra": ["--temp", "0", "--ignore-eos", "--prompt-batch", "256"],
 }
+# Workstream A: the same two decodes with the prompt's own picks preloaded after the prompt.
+ADAPTIVE_GREEDY = dict(GREEDY, name="adaptive-greedy", adaptive=True)
+ADAPTIVE_SAMPLED = dict(SAMPLED, name="adaptive-sampled", adaptive=True)
 
 
 def run(runner, model, case, ids_path, cpu, profile=None, profile_out=None):
@@ -56,6 +62,8 @@ def run(runner, model, case, ids_path, cpu, profile=None, profile_out=None):
     command += ["--dump-ids", ids_path]
     if cpu:
         command.append("--cpu-experts")
+        if case.get("adaptive"):
+            command.append("--cpu-adaptive")
         if profile:
             command += ["--expert-profile", profile]
     if profile_out:
@@ -87,6 +95,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runner", default=DEFAULT_RUNNER)
     parser.add_argument("--model", default=os.environ.get("STRATA_VK_MODEL", ""))
+    parser.add_argument("--adaptive", action="store_true",
+                        help="also run the 128 greedy and 64 sampled arms with --cpu-experts --cpu-adaptive")
     parser.add_argument("--write-profile", action="store_true",
                         help="let the all-GPU greedy run write a profile the CPU runs then use")
     parser.add_argument("--profile", default="", help="a profile for the CPU runs (with --write-profile: where to write it)")
@@ -102,7 +112,10 @@ def main():
     tmp = tempfile.mkdtemp(prefix="strata-vk4-cpu-experts-")
     profile = args.profile if args.profile else os.path.join(tmp, "expert_use.txt")
     ok = True
-    for case in (GREEDY, SAMPLED, BATCH):
+    cases = [GREEDY, SAMPLED, BATCH]
+    if args.adaptive:
+        cases += [ADAPTIVE_GREEDY, ADAPTIVE_SAMPLED]
+    for case in cases:
         gpu_path = os.path.join(tmp, case["name"] + ".gpu.ids")
         cpu_path = os.path.join(tmp, case["name"] + ".cpu.ids")
         write_profile = args.write_profile and case is GREEDY

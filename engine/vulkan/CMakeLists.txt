@@ -267,7 +267,7 @@ if(STRATA_VULKAN_BUILD_TESTS)
     # skips 77 without it.
     add_test(NAME strata_vulkan_cpu_experts_check
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/cpu_experts_check.py
-                     --runner $<TARGET_FILE:strata_vulkan_gemma4_run> --write-profile)
+                     --runner $<TARGET_FILE:strata_vulkan_gemma4_run> --write-profile --adaptive)
     set_tests_properties(strata_vulkan_cpu_experts_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 
     # W4b-2: a stop picked inside a speculative window must not forward the post-stop draft row.  It needs both the

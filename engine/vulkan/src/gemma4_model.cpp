@@ -560,6 +560,9 @@ struct Gemma4Model::Impl {
     std::vector<CpuExpertBatch> cpu_batch_tasks;
     ExpertProfile profile_;     // the resident set's ranking when --expert-profile was given
     ExpertProfile run_use_;     // this run's counts when --dump-expert-use was given (layers() == 0 otherwise)
+    bool cpu_adaptive_ = false; // workstream A: replace the resident set with the prompt's own top slots before decode
+    bool adaptive_collecting_ = false;   // true between begin_adaptive_prompt() and preload_prompt_hot_set()
+    ExpertProfile prompt_use_;  // the current prompt's per-layer picks (adaptive mode only)
 
     // The one persistent host-visible staging arena the expert slices are gathered into: room for the largest layer's
     // gathered gate/up tensor at `staging_gu_off` and its gathered down tensor at `staging_down_off`, both 16-byte
@@ -662,6 +665,11 @@ struct Gemma4Model::Impl {
     void stage_experts_cpu(Layer& L, const std::vector<int32_t>& picked);
     void layer_experts_cpu_hits(Layer& L, const Buffer& xbuf, uint32_t x_base);
     void preload_cpu_residents();
+    // The per-layer resident fill shared by the load-time preload and the adaptive one: `profile` ranks each layer's
+    // experts (null: 0..slots-1), and `skip_unchanged` leaves a slot alone when it already holds the ranked expert.
+    // Adds the slots actually written to *experts and their expert bytes to *bytes.
+    void preload_resident_profile(const ExpertProfile* profile, uint64_t* experts, uint64_t* bytes,
+                                  bool skip_unchanged);
     // The batched prompt's CPU misses: the grouped (>= kBatchThreshold rows) and the per-token (a shorter call, or a
     // layer without a device cache) forms.  Both read the miss's x from the host and leave the cache untouched.
     void layer_experts_grouped_cpu(Layer& L, const MoeRows& rows, const std::vector<uint32_t>& missing, uint32_t n);
@@ -1313,39 +1321,8 @@ void Gemma4Model::Impl::preload_cpu_residents() {
                                      "; lower --prompt-batch");
         }
     }
-    for (Layer& L : stack) {
-        const uint32_t slots = L.cache.slots();
-        if (slots == 0) continue;
-        const uint32_t resident = std::min<uint32_t>(slots, n_expert);
-        const uint32_t il = static_cast<uint32_t>(&L - stack.data());
-        std::vector<int32_t> ids = profile_.layers() != 0 ? profile_.top(il, resident) : std::vector<int32_t>();
-        if (ids.empty()) {
-            ids.resize(resident);
-            for (uint32_t s = 0; s < resident; ++s) ids[s] = static_cast<int32_t>(s);
-        }
-        L.cache.preload(ids);
-        const uint64_t gu_bytes = L.gu.expert_bytes();
-        const uint64_t down_bytes = L.down.expert_bytes();
-        auto* base = static_cast<uint8_t*>(staging.mapped());
-        for (uint32_t first = 0; first < resident; first += n_used) {
-            const uint32_t count = std::min(n_used, resident - first);
-            for (uint32_t k = 0; k < count; ++k) {
-                gather_expert(L, static_cast<uint32_t>(ids[first + k]),
-                              base + staging_gu_off + static_cast<uint64_t>(k) * gu_bytes,
-                              base + staging_down_off + static_cast<uint64_t>(k) * down_bytes);
-            }
-            dev->sequence_begin();
-            for (uint32_t k = 0; k < count; ++k) {
-                dev->sequence_copy(staging, staging_gu_off + static_cast<uint64_t>(k) * gu_bytes, L.cache_gu,
-                                   static_cast<uint64_t>(first + k) * gu_bytes, gu_bytes);
-                dev->sequence_copy(staging, staging_down_off + static_cast<uint64_t>(k) * down_bytes, L.cache_down,
-                                   static_cast<uint64_t>(first + k) * down_bytes, down_bytes);
-            }
-            dev->sequence_end();
-            stats.cpu_resident_bytes += static_cast<uint64_t>(count) * (gu_bytes + down_bytes);
-        }
-        stats.cpu_resident_experts += resident;
-    }
+    preload_resident_profile(profile_.layers() != 0 ? &profile_ : nullptr, &stats.cpu_resident_experts,
+                             &stats.cpu_resident_bytes, false);
     stats.cpu_resident_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::fprintf(stderr,
                  "gemma4: CPU experts: %llu resident experts (%.1f GiB) copied into the device caches in %.1f s; the "
@@ -1353,6 +1330,61 @@ void Gemma4Model::Impl::preload_cpu_residents() {
                  static_cast<unsigned long long>(stats.cpu_resident_experts),
                  static_cast<double>(stats.cpu_resident_bytes) / (1024.0 * 1024.0 * 1024.0),
                  stats.cpu_resident_seconds);
+}
+
+// The shared resident fill.  `profile` ranks each layer's experts (null means experts 0..slots-1); `skip_unchanged`
+// is the adaptive preload's: a slot that already holds the ranked expert keeps its bytes and no copy is recorded (the
+// prompt's set and the initial static set overlap, and the device copy is the cost that must be measured).  The cache
+// is only read for its old occupants and then preloaded, so this never evicts a pick or touches the LRU's plan; it
+// must run between sequences.
+void Gemma4Model::Impl::preload_resident_profile(const ExpertProfile* profile, uint64_t* experts, uint64_t* bytes,
+                                                 bool skip_unchanged) {
+    for (Layer& L : stack) {
+        const uint32_t slots = L.cache.slots();
+        if (slots == 0) continue;
+        const uint32_t resident = std::min<uint32_t>(slots, n_expert);
+        const uint32_t il = static_cast<uint32_t>(&L - stack.data());
+        std::vector<int32_t> ids = profile != nullptr ? profile->top(il, resident) : std::vector<int32_t>();
+        if (ids.empty()) {
+            ids.resize(resident);
+            for (uint32_t s = 0; s < resident; ++s) ids[s] = static_cast<int32_t>(s);
+        }
+        std::vector<int32_t> old(resident, -1);
+        if (skip_unchanged) {
+            for (uint32_t s = 0; s < resident; ++s) old[s] = L.cache.occupant(s);
+        }
+        L.cache.preload(ids);
+        const uint64_t gu_bytes = L.gu.expert_bytes();
+        const uint64_t down_bytes = L.down.expert_bytes();
+        auto* base = static_cast<uint8_t*>(staging.mapped());
+        for (uint32_t first = 0; first < resident; first += n_used) {
+            const uint32_t count = std::min(n_used, resident - first);
+            uint32_t packed = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t slot = first + k;
+                if (skip_unchanged && old[slot] == ids[slot]) continue;
+                gather_expert(L, static_cast<uint32_t>(ids[slot]),
+                              base + staging_gu_off + static_cast<uint64_t>(packed) * gu_bytes,
+                              base + staging_down_off + static_cast<uint64_t>(packed) * down_bytes);
+                ++packed;
+            }
+            if (packed == 0) continue;
+            dev->sequence_begin();
+            uint32_t copied = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t slot = first + k;
+                if (skip_unchanged && old[slot] == ids[slot]) continue;
+                dev->sequence_copy(staging, staging_gu_off + static_cast<uint64_t>(copied) * gu_bytes, L.cache_gu,
+                                   static_cast<uint64_t>(slot) * gu_bytes, gu_bytes);
+                dev->sequence_copy(staging, staging_down_off + static_cast<uint64_t>(copied) * down_bytes,
+                                   L.cache_down, static_cast<uint64_t>(slot) * down_bytes, down_bytes);
+                ++copied;
+            }
+            dev->sequence_end();
+            *experts += copied;
+            *bytes += static_cast<uint64_t>(copied) * (gu_bytes + down_bytes);
+        }
+    }
 }
 
 // One token's picks for the CPU-miss tier.  The cache is read, never planned: slot_of() says which picks are
@@ -1833,6 +1865,35 @@ void Gemma4Model::Impl::dump_logits(uint32_t pos, uint32_t token) {
     std::fflush(logits_out);
 }
 
+void Gemma4Model::begin_adaptive_prompt() {
+    Impl& m = *impl_;
+    if (!m.cpu_adaptive_) {
+        throw std::logic_error("gemma4: begin_adaptive_prompt needs the adaptive CPU tier (Gemma4Params::cpu_adaptive)");
+    }
+    m.prompt_use_ = ExpertProfile(m.n_layers, m.n_expert);
+    m.adaptive_collecting_ = true;
+}
+
+void Gemma4Model::preload_prompt_hot_set() {
+    Impl& m = *impl_;
+    if (!m.cpu_adaptive_) {
+        throw std::logic_error("gemma4: preload_prompt_hot_set needs the adaptive CPU tier (Gemma4Params::cpu_adaptive)");
+    }
+    // A second call without a new prompt would rank the same counts; the runner calls it once after the prompt.
+    m.adaptive_collecting_ = false;
+    m.stats.cpu_adaptive_experts = 0;
+    m.stats.cpu_adaptive_bytes = 0;
+    const auto started = std::chrono::steady_clock::now();
+    m.preload_resident_profile(&m.prompt_use_, &m.stats.cpu_adaptive_experts, &m.stats.cpu_adaptive_bytes, true);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    m.stats.phases.adaptive += seconds;
+    std::fprintf(stderr,
+                 "gemma4: CPU adaptive: %llu expert slots (%.1f GiB copied) from the prompt's own picks preloaded in "
+                 "%.1f s; the decode uses this set\n",
+                 static_cast<unsigned long long>(m.stats.cpu_adaptive_experts),
+                 static_cast<double>(m.stats.cpu_adaptive_bytes) / (1024.0 * 1024.0 * 1024.0), seconds);
+}
+
 void Gemma4Model::write_expert_use(const std::string& path) const {
     if (impl_->run_use_.layers() == 0) {
         throw std::runtime_error("gemma4: expert use was not counted in this run (set --dump-expert-use at load)");
@@ -1901,6 +1962,14 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         m.cpu_pool_ = std::make_unique<CpuExpertPool>(m.cpu_threads_);
         m.cpu_x.assign(m.n_embd, 0.0f);
         m.cpu_positions.assign(m.n_used, 0);
+    }
+    m.cpu_adaptive_ = params.cpu_adaptive;
+    if (m.cpu_adaptive_ && !m.cpu_experts_) {
+        throw std::runtime_error("gemma4: --cpu-adaptive is the CPU tier's prompt hot set; add --cpu-experts");
+    }
+    if (m.cpu_adaptive_) {
+        m.prompt_use_ = ExpertProfile(m.n_layers, m.n_expert);
+        m.adaptive_collecting_ = true;   // a one-shot run that skips begin_adaptive_prompt still counts from load
     }
     if (!params.expert_use_out.empty()) m.run_use_ = ExpertProfile(m.n_layers, m.n_expert);
     if (!params.expert_profile.empty()) {
@@ -2659,6 +2728,12 @@ void Gemma4Model::Impl::graph_serial(int32_t token, uint32_t pos) {
                 if (id < n_expert) run_use_.add(il, id);
             }
         }
+        if (adaptive_collecting_) {
+            for (uint32_t e = 0; e < n_used; ++e) {
+                const uint32_t id = static_cast<uint32_t>(picked[e]);
+                if (id < n_expert) prompt_use_.add(il, id);
+            }
+        }
 
         // W3 step 2's predictor inputs (only when the flag is on, so the default path allocates and writes nothing):
         // every pick counts towards the layer's frequency profile, and the list is kept so the prefetch can report
@@ -2851,6 +2926,14 @@ void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32
                 std::fprintf(stderr, "route force: pos %u layer %u slot %u: %d -> %u\n", pos, il, force.slot, id,
                              force.expert);
                 id = static_cast<int32_t>(force.expert);
+            }
+        }
+        if (adaptive_collecting_) {
+            for (uint32_t t = 0; t < n; ++t) {
+                for (uint32_t e = 0; e < n_used; ++e) {
+                    const uint32_t id = static_cast<uint32_t>(picked[t * n_used + e]);
+                    if (id < n_expert) prompt_use_.add(il, id);
+                }
             }
         }
         if (run_use_.layers() != 0) {

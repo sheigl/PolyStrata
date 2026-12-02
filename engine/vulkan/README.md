@@ -55,7 +55,8 @@ ctest --test-dir build-vulkan --output-on-failure  # see Tests below
 # The same greedy text the golden files hold
 python3 engine/vulkan/tools/golden_check.py --model GEMMA4.gguf --llama-bin /path/to/llama.cpp/build/bin
 # The CPU tier's ids against the all-GPU path's (128 greedy, 64 sampled, and a ~1,000-token prompt at batch 256)
-python3 engine/vulkan/tools/cpu_experts_check.py --runner ./build-vulkan/strata_vulkan_gemma4_run --write-profile
+python3 engine/vulkan/tools/cpu_experts_check.py --runner ./build-vulkan/strata_vulkan_gemma4_run \
+    --write-profile --adaptive
 ```
 
 `strata_vulkan_gemma4_run` prints its usage line with every switch: `--prompt`, `--prompt-file`, `--tokens`, `-n`,
@@ -66,7 +67,9 @@ docs/VULKAN.md says what each is for.  `--cpu-experts` works for serial decode a
 (`--prompt-batch`): the resident experts run on the card and the missing ones on the CPU, with the batch's input rows
 read back and the misses' outputs uploaded instead of the expert weights.  It needs the host preload and refuses
 `--prefetch-experts` and `--spec`.  `--cpu-threads 0` uses the hardware's count; 32 measured best on the 20-core,
-40-thread test box, so `--cpu-threads 32` is the value to try for a CPU-heavy prompt.
+40-thread test box, so `--cpu-threads 32` is the value to try for a CPU-heavy prompt.  `--cpu-adaptive` collects the
+prompt's own picks and replaces the resident set before the first decode token; it is off by default because the
+measured net is worse at 64/128 decode tokens and only breaks even around 300-500 (docs/VULKAN.md, workstream A).
 
 Exit codes: 0 all checks match, 1 a mismatch or a refused request, 77 no Vulkan compute device or no subgroup
 arithmetic for the attention test. `--device N` picks a card; `STRATA_VK_VALIDATE=1` enables the validation layer
@@ -81,8 +84,9 @@ kernel and encoder tests need `STRATA_VK_MMPROJ` (the image test also needs the 
 those they return 77 and ctest reports them as skipped. The loader-refusal test is synthetic and always runs. The
 tests that need the card return 77 when there is no Vulkan compute device. The golden check is the slow one: **about
 two minutes** on the RX 580, because it generates four short texts one token at a time and compares every byte.  The
-CPU tier's parity check (`tools/cpu_experts_check.py`) runs six model loads (128 greedy, 64 sampled and a
-1,022-token prompt at batch 256) and takes about six minutes more; like the golden check it needs `STRATA_VK_MODEL`.
+CPU tier's parity check (`tools/cpu_experts_check.py`) runs ten model loads with `--adaptive` (128 greedy, 64 sampled,
+their two adaptive variants, and a 1,022-token prompt at batch 256) and takes about ten minutes more; without
+`--adaptive` it runs the three base arms only.  Like the golden check it needs `STRATA_VK_MODEL`.
 
 ```sh
 STRATA_VK_MMPROJ=/path/mmproj.gguf ./build-vulkan/strata_vulkan_gemma4_vision_test

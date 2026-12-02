@@ -401,6 +401,7 @@ int run_serve(Gemma4Model& model, const Gemma4Tokenizer& tokenizer, const Gemma4
         // The prompt from position 0.  --prompt-batch uses the same chunked prefill as the one-shot; the last chunk's
         // last row's logits are the ones the first generated token is drawn from.
         const auto t_request = now();
+        if (params.cpu_adaptive) model.begin_adaptive_prompt();
         uint32_t pos = 0;
         try {
             if (params.prompt_batch == 0) {
@@ -425,7 +426,16 @@ int run_serve(Gemma4Model& model, const Gemma4Tokenizer& tokenizer, const Gemma4
         }
         const auto t_prefill = now();
         const double prompt_ms = milliseconds(t_request, t_prefill);
-        const auto t_decode = now();
+        const auto t_decode = now();   // the decode wall includes the adaptive preload
+        if (params.cpu_adaptive) {
+            try {
+                model.preload_prompt_hot_set();
+            } catch (const std::exception& e) {
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                continue;
+            }
+        }
         uint32_t generated = 0;
         const char* finish = "length";
         bool quit_after = false;
@@ -591,7 +601,7 @@ int main(int argc, char** argv) {
         "          [--temp T] [--top-k K] [--top-p P] [--min-p M] [--seed N] [--ctx N] [--device N]\n"
         "          [--ignore-eos] [--kv fp32|fp16]\n"
         "          [--expert-ram on|off] [--expert-ram-gb N] [--expert-vram-mib N]\n"
-        "          [--cpu-experts [--cpu-threads N]] [--expert-profile FILE] [--dump-expert-use FILE]\n"
+        "          [--cpu-experts [--cpu-threads N]] [--cpu-adaptive] [--expert-profile FILE] [--dump-expert-use FILE]\n"
         "          [--prompt-batch N] [--prefetch-experts N]\n"
         "          [--draft-model PATH] [--draft-vocab N] [--spec N] [--spec-follow]\n"
         "          [--spec-oracle] [--spec-corrupt N] [--spec-batched | --spec-sequential]\n"
@@ -694,6 +704,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             params.cpu_threads = static_cast<uint32_t>(v);
+        } else if (a == "--cpu-adaptive") {
+            params.cpu_adaptive = true;
         } else if (a == "--expert-profile") {
             params.expert_profile = value("--expert-profile");
         } else if (a == "--dump-expert-use") {
@@ -811,6 +823,10 @@ int main(int argc, char** argv) {
     }
     if (params.cpu_threads != 0 && !params.cpu_experts) {
         std::fprintf(stderr, "--cpu-threads needs --cpu-experts\n");
+        return 2;
+    }
+    if (params.cpu_adaptive && !params.cpu_experts) {
+        std::fprintf(stderr, "--cpu-adaptive is the CPU tier's prompt hot set; add --cpu-experts\n");
         return 2;
     }
     if (!params.expert_profile.empty() && !params.cpu_experts) {
@@ -1271,6 +1287,7 @@ int main(int argc, char** argv) {
             d.experts = a.experts - b.experts;
             d.prefetch = a.prefetch - b.prefetch;
             d.cpu = a.cpu - b.cpu;
+            d.adaptive = a.adaptive - b.adaptive;
             d.tail = a.tail - b.tail;
             d.head = a.head - b.head;
             return d;
@@ -1279,7 +1296,7 @@ int main(int argc, char** argv) {
                                      const TailPhases& tail, double model_tokens, double tail_tokens, double wall) {
             const double w = wall > 0.0 ? wall : 1.0;
             const double model_sum = p.layer_seq + p.front + p.ffn + attention + p.router + p.gather + p.experts +
-                                     p.tail + p.head;
+                                     p.adaptive + p.tail + p.head;
             const double tail_sum = tail.logits + tail.sample + tail.print;
             const double mt = model_tokens > 0.0 ? model_tokens : 1.0;
             const double tt = tail_tokens > 0.0 ? tail_tokens : 1.0;
@@ -1290,20 +1307,20 @@ int main(int argc, char** argv) {
                              tail_sum, 100.0 * (wall - model_sum - tail_sum) / w);
             std::fprintf(stderr,
                          "stats: phases %s: layer_seq %.2f, layer0_seq %.2f, front %.2f, attention %.2f, ffn %.2f, "
-                         "router %.2f, gather %.2f, experts %.2f (of which prefetch %.2f), tail %.2f, head %.2f, "
-                         "logits_dl %.2f, sample %.2f, print %.2f (s)\n",
+                         "router %.2f, gather %.2f, experts %.2f (of which prefetch %.2f), adaptive %.2f, tail %.2f, "
+                         "head %.2f, logits_dl %.2f, sample %.2f, print %.2f (s)\n",
                          what, p.layer_seq, p.layer0_seq, p.front, attention, p.ffn, p.router, p.gather, p.experts,
-                         p.prefetch, p.tail, p.head, tail.logits, tail.sample, tail.print);
+                         p.prefetch, p.adaptive, p.tail, p.head, tail.logits, tail.sample, tail.print);
             std::fprintf(stderr,
                          "stats: phases %s per token (over %.0f model positions, %.0f runner steps): layer_seq %.1f, "
                          "front %.1f, attention "
-                         "%.1f, ffn %.1f, router %.1f, gather %.1f, experts %.1f (prefetch %.1f), tail %.1f, head %.1f, "
-                         "logits_dl %.1f, sample %.1f, print %.1f (ms)\n",
+                         "%.1f, ffn %.1f, router %.1f, gather %.1f, experts %.1f (prefetch %.1f), adaptive %.1f, "
+                         "tail %.1f, head %.1f, logits_dl %.1f, sample %.1f, print %.1f (ms)\n",
                          what, model_tokens, tail_tokens, 1000.0 * p.layer_seq / mt, 1000.0 * p.front / mt,
                          1000.0 * attention / mt, 1000.0 * p.ffn / mt, 1000.0 * p.router / mt, 1000.0 * p.gather / mt,
-                         1000.0 * p.experts / mt, 1000.0 * p.prefetch / mt, 1000.0 * p.tail / mt,
-                         1000.0 * p.head / mt, 1000.0 * tail.logits / tt, 1000.0 * tail.sample / tt,
-                         1000.0 * tail.print / tt);
+                         1000.0 * p.experts / mt, 1000.0 * p.prefetch / mt, 1000.0 * p.adaptive / mt,
+                         1000.0 * p.tail / mt, 1000.0 * p.head / mt, 1000.0 * tail.logits / tt,
+                         1000.0 * tail.sample / tt, 1000.0 * tail.print / tt);
             if (params.cpu_experts) {
                 // A sub-interval of `experts`: the host products overlapped with the resident experts' submission.
                 std::fprintf(stderr, "stats: phases %s: of experts, CPU products %.2f s (%.1f ms a position)\n", what,
@@ -1338,6 +1355,8 @@ int main(int argc, char** argv) {
                 done += chunk;
             }
         };
+        uint64_t adaptive_hits_before = 0, adaptive_misses_before = 0;
+        if (params.cpu_adaptive) model.begin_adaptive_prompt();
         forward_tokens(prompt_ids);
         const auto t_prompt_logits = stats ? std::chrono::steady_clock::now() : no_time;
         model.logits().download(logits.data(), sizeof(float) * logits.size());
@@ -1345,6 +1364,14 @@ int main(int argc, char** argv) {
         const auto after_prompt = std::chrono::steady_clock::now();
         const Gemma4Model::Stats::Phases phases_prompt = model.stats().phases;
         const double attention_prompt = model.stats().attention_seconds;
+        // Workstream A: the prompt's picks are complete; replace the resident set before the first decode token.  The
+        // prompt wall above ends before this, and the decode clock (after_prompt) started before it, so the reported
+        // decode rate is the net rate including this preload.
+        if (params.cpu_adaptive) {
+            adaptive_hits_before = model.stats().cache_hits;
+            adaptive_misses_before = model.stats().cache_misses;
+            model.preload_prompt_hot_set();
+        }
 
         std::vector<int32_t> all = prompt_ids;
         std::string printed = tokenizer.decode(prompt_ids);
@@ -1829,6 +1856,20 @@ int main(int argc, char** argv) {
                              static_cast<unsigned long long>(s.cpu_resident_experts),
                              static_cast<double>(s.cpu_resident_bytes) / (1024.0 * 1024.0 * 1024.0),
                              s.cpu_resident_seconds);
+                if (params.cpu_adaptive) {
+                    const uint64_t decode_hits = s.cache_hits - adaptive_hits_before;
+                    const uint64_t decode_misses = s.cache_misses - adaptive_misses_before;
+                    const double decode_picks = static_cast<double>(decode_hits + decode_misses);
+                    std::fprintf(stderr,
+                                 "stats: CPU adaptive: %llu expert slots (%.1f MB copied) preloaded after the prompt in "
+                                 "%.2f s; decode resident %.1f%% (%llu hits, %llu misses); the decode wall includes "
+                                 "the preload\n",
+                                 static_cast<unsigned long long>(s.cpu_adaptive_experts),
+                                 static_cast<double>(s.cpu_adaptive_bytes) / (1024.0 * 1024.0), s.phases.adaptive,
+                                 decode_picks > 0 ? 100.0 * static_cast<double>(decode_hits) / decode_picks : 0.0,
+                                 static_cast<unsigned long long>(decode_hits),
+                                 static_cast<unsigned long long>(decode_misses));
+                }
                 if (s.cpu_batch_x_bytes != 0 || s.cpu_batch_out_bytes != 0) {
                     std::fprintf(stderr,
                                  "stats: CPU batch: %.1f MB batch input rows read back, %.1f MB compact outputs "

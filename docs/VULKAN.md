@@ -699,12 +699,51 @@ gathers and copies all-GPU. Batch 32 read 289.3 MB and uploaded 136.3 MB, agains
 on greedy and 6.6% on sampled, and a fixed 32 would be wrong on a machine with fewer CPUs. `--cpu-threads 32` is the
 recommended value on this box when the prompt is CPU-heavy.
 
+#### The adaptive post-prompt hot set (workstream A)
+
+`--cpu-adaptive` (opt-in, needs `--cpu-experts`) collects the prompt's own per-layer router picks while the prompt is
+prefilled, then - after the prompt's last forward and before the first decode token - ranks each layer's counts, takes
+the cache's `slots` top experts, and replaces the resident set. It does not evict a pick during the prompt, does not
+race a prompt sequence, and does not run a second prefill. `--expert-profile`, if also given, fills the cache at load
+so the prompt runs with the same set as the static path; the adaptive set replaces it for decode (the adaptive set
+wins). The runner calls `begin_adaptive_prompt()` before the prompt and `preload_prompt_hot_set()` after it; the
+preload is measured in `Stats::Phases::adaptive` and is inside the decode wall, so the reported decode rate is the net
+rate. The model's own test forces layer 1 to experts 100..107 and layer 2 to expert 5 for a 32-token prompt, then
+checks that the adaptive set placed them and that the four generated ids still match the serial path.
+
+The measured net on the RX 580, 2026-12-02 (all-GPU baseline this session; static cross-prompt is the fair profile;
+adaptive is the prompt's own picks):
+
+| Workload | All-GPU | Static cross-prompt | Adaptive preload | Adaptive decode, net | Net tok/s | Steady tok/s | Decode resident |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6-token prompt, 128 greedy | 171 ms | 17.54 s (7.30) | 6.25 s, 5.28 GB | 28.42 s | 4.50 | 5.73 | 41.1% |
+| 6-token prompt, 64 sampled | 222 ms (4.57) | 8.56 s (7.05) | 6.96 s, 5.28 GB | 17.18 s | 3.72 | 6.16 | 46.4% |
+| 1,022-token prompt, batch 256, 128 greedy | - | 30.92 s (4.14) | 8.18 s, 4.98 GB | 37.46 s | 3.42 | 4.34 | 86.1% |
+| 1,022-token prompt, batch 256, 512 greedy | - | 128.17 s (3.99) | 9.20 s, 4.98 GB | 126.51 s | 4.05 | 4.36 | 86.9% |
+
+The adaptive set does not pay at 64 or 128 tokens. After a 6-token prompt the prompt's 48 picks are too sparse: the
+decode is only 41-46% resident, worse than the static cross-prompt profile's 69.9%, so the steady rate is also worse
+and the preload cannot be recovered. After a 1,022-token prompt the set is good (86-87% of the decode's picks) and the
+steady decode improves by about 5-9% (CPU products 43.9-50.2 ms against 66-70 ms), but the 8.2-9.2 s preload makes the
+128-token net worse; the 512-token net was about break-even to 1.3% better, and the break-even is roughly 300-500
+tokens. The preload moves 4.98-5.28 GB at 0.54-0.84 GB/s (the host gather plus the per-copy barrier), slower than the
+short 1.46 GB/s copy estimate. The `10.66-11.56 tok/s` same-prompt figure in the earlier table was an oracle profile
+built from the full 128-token **decode** run, including the generated tokens; a prompt-only set cannot contain the
+continuation's experts. The flag stays off by default; it is useful only when a long prompt is followed by a
+generation of several hundred tokens. `tools/cpu_experts_check.py --adaptive` adds the two adaptive decoder arms (128
+greedy, 64 sampled) to the parity check; the CTest passes `--adaptive`. The model test forces the 32-token prompt's layer 1 to experts 100..107 and
+layer 2 to expert 5, checks the adaptive set placed them, and the four ids match the serial path; the adaptive 128
+greedy and 64 sampled ids match the all-GPU path; the default text goldens remain 4/4. The adaptive process held
+**7,842,267,136 bytes (7.30 GiB)** with the automatic budget and adds no device buffer.
+
+
 The tier adds no expert VRAM. The serial decode's automatic-budget process held **7,842,304,000 bytes (7.30 GiB)**
 and its `--expert-vram-mib 4700` run **7,074,058,240 bytes (6.59 GiB)**. The batched prompt's automatic-budget process
 held **7,839,371,264 bytes (7.30 GiB)**: its own buffers are in the model's total (2,333 MiB at batch 256) and the CPU
 tier adds no device buffer, reusing the staging arena for the misses' outputs. The batch 256 run at
 `--expert-vram-mib 4700` held **7,365,644,288 bytes (6.86 GiB)**, under the 7.5 GB ceiling, and still ran at 23.46
-tok/s. Load is 21-24 s instead of 16-17 s: the 5.2 GiB resident fill.
+tok/s. The adaptive run held **7,842,267,136 bytes (7.30 GiB)** with the automatic budget; it adds no device buffer
+(the same cache slots, the staging arena and model buffers). Load is 21-24 s instead of 16-17 s: the 5.2 GiB resident fill.
 
 **What was checked.** The CPU decoders are compared with independent double decodes of the GGUF block formulas, and
 the four-row products with four one-row products bit for bit; with `STRATA_VK_MODEL` the same checks run on real
@@ -715,15 +754,18 @@ preload bug copied the wrong expert; that was caught by this test and fixed). Th
 `--cpu-experts` and a profile, and the default all-GPU path is still 4/4. The batched prompt's ids were identical to
 the serial path for the batch test's 1, 31, 32, 33, 64 and 200-token prompts, and to the all-GPU batch path for the
 1,022-token prompt at batch 256 and 32. `ctest` with the model and the mmproj is **27/27** (25 passed, 2 draft/spec
-tests skipped), 855.16 s: the batch test 313 s (including its CPU-batch model) and
-`tools/cpu_experts_check.py` (128 greedy, 64 sampled and the 1,022-token batch 256 prompt, writing and using a
-profile) 345 s.
+tests skipped), 1087.35 s: the batch test 357 s (including its CPU-batch and adaptive models) and
+`tools/cpu_experts_check.py` (128 greedy, 64 sampled, their adaptive variants, and the 1,022-token batch 256 prompt,
+writing and using a profile) 525 s. After the P3 flag fix the parity test was re-run with the explicit `--adaptive`
+invocation and passed in 613.92 s; the product code was unchanged. The adaptive preload's forced-pick placement and
+the adaptive 128/64 ids are in those tests.
 
 **Limits.** The tier runs serial decode and a batched prompt's grouped MoE; a call below the batch threshold or a
 layer without a device cache uses the per-token form. `--prefetch-experts` and `--spec` are refused rather than run
-through an all-GPU assumption. The resident set is static for the whole run; a profile is what makes it hot, and a
-per-prompt or evolving set is not implemented, so a cross-prompt profile is the fair figure and the same-prompt one
-is an upper bound. CPU float arithmetic differs from the shaders, so a near-tie can flip; the tested prompts
+through an all-GPU assumption. The resident set is static during decode except for the optional post-prompt adaptive
+preload; there is no evolving set inside a long generation and no two-pass prompt hot set. The static cross-prompt
+profile is the fair figure; the earlier same-prompt profile included the decode's own generated tokens and is an
+oracle, while `--cpu-adaptive` uses only the prompt's picks and does not pay at 64/128 tokens (above). CPU float arithmetic differs from the shaders, so a near-tie can flip; the tested prompts
 matched, but that is measured, not guaranteed (the project's golden rule is the generated text/ids). The default
 pool is the hardware's 40 threads; 32 measured best, and no NUMA placement or wider SIMD kernel was added. The
 batched CPU product reads an expert's weights once for four compact rows; a single row still uses the one-row

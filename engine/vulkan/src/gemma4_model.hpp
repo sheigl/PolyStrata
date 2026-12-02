@@ -113,6 +113,13 @@ struct Gemma4Params {
     std::string expert_profile;   // a profile (--dump-expert-use's format) for the resident set; empty: experts 0..slots-1
     std::string expert_use_out;   // write this run's per-(layer, expert) pick counts here; empty: do not count
 
+    // Workstream A (opt-in; needs `cpu_experts`): after the prompt's prefill, rank the prompt's own per-layer router
+    // picks and replace the resident set before the first decode token, so the decode sees the prompt's hot set
+    // without a second prefill.  The post-prompt preload is a device copy of the changed slots, measured; the prompt's
+    // own output and time are unchanged.  If `expert_profile` is also set it fills the cache at load, so the prompt
+    // runs with the same set as the static path; the adaptive set replaces it before decode (the adaptive set wins).
+    bool cpu_adaptive = false;
+
     // Diagnostics, all off when empty (plan §9, VK4-S4-4).  `router_dump` writes one line per layer and position with
     // the router's 128 scaled scores, the eight ids the graph then used (after any force) and their weights;
     // `logits_dump` writes one record per forward with the position, the token and the softcapped logits as f32;
@@ -221,6 +228,8 @@ public:
         uint64_t cpu_experts = 0;
         uint64_t cpu_batch_x_bytes = 0;    // batched prompt: the xn2b rows read back to the host
         uint64_t cpu_batch_out_bytes = 0;  // batched prompt: the misses' compact outputs written back to yc
+        uint64_t cpu_adaptive_experts = 0; // workstream A: slots rewritten from the prompt's own ranking
+        uint64_t cpu_adaptive_bytes = 0;   // the expert bytes those slots copied (changed slots only)
 
         // W2: every layer's K and V buffers as allocated, in the run's format (fp32: 4 bytes a value, fp16: 2).
         uint64_t kv_bytes = 0;
@@ -244,6 +253,7 @@ public:
                                        // the expert submission - a sub-interval of `experts`, so it is not added again
             double cpu = 0.0;          // the CPU-miss tier's host products, overlapped with the resident experts'
                                        // submission - also a sub-interval of `experts`
+            double adaptive = 0.0;     // workstream A: the post-prompt hot-set preload, before the first decode token
             double tail = 0.0;         // batch graph: the tail submission (MoE norm, dense/MoE sum, post-FFN norm,
                                        // residual, layer scale)
             double head = 0.0;         // the final norm, the tied output matvec and the soft cap
@@ -278,6 +288,14 @@ public:
     // profile format ExpertProfile reads.  Throws when the run was not counting.  The runner calls it once after
     // generation; the counts include every forwarded position's picks.
     void write_expert_use(const std::string& path) const;
+
+    // Workstream A.  `begin_adaptive_prompt` clears the prompt's pick counts and starts collecting; call it before
+    // the prompt of a one-shot run, or before each request in --serve.  `preload_prompt_hot_set` ranks the prompt's
+    // picks, copies each layer's top `slots` experts into the cache (skipping slots whose expert is unchanged), stops
+    // collecting, and records the cost in Stats::cpu_adaptive_* and Stats::Phases::adaptive.  It must be called after
+    // the prompt's last forward has ended and before the first decode token; both throw when `cpu_adaptive` is off.
+    void begin_adaptive_prompt();
+    void preload_prompt_hot_set();
 
     // Runs one token at `pos`, leaving the vocabulary's logits (after the soft cap) in `logits()`.
     void forward(int32_t token, uint32_t pos);

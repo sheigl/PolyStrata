@@ -1918,6 +1918,50 @@ bool test_model(Device& device, const std::string& path) {
                     static_cast<unsigned long long>(st.cache_evictions));
     }
 
+    // Workstream A: the post-prompt hot set.  The 32-token prompt's forced picks make layer 1 use experts 100..107
+    // and layer 2 expert 5; after the prompt, the adaptive preload must rank those first, place them in the cache, and
+    // the four generated ids must still be the serial path's.
+    std::vector<int32_t> adaptive;
+    {
+        Gemma4Params params;
+        params.ctx = ctx;
+        params.prompt_batch = 32;
+        params.cpu_experts = true;
+        params.cpu_adaptive = true;
+        params.force_experts = forces;
+        Gemma4Model model = Gemma4Model::load(*file, device, params);
+        logits.assign(model.vocab(), 0.0f);
+        const std::vector<int32_t> prompt(ids.begin(), ids.begin() + 32);
+        model.begin_adaptive_prompt();
+        model.forward_batch(prompt.data(), 0, 32);
+        model.preload_prompt_hot_set();
+        const Gemma4Model::Stats& st = model.stats();
+        expect(st.cpu_adaptive_experts != 0 && st.cpu_adaptive_bytes != 0,
+               "the adaptive preload copied no expert slot");
+        expect(st.cache_evictions == 0, "adaptive mode moved the expert cache");
+        expect(st.gathered_bytes == 0, "adaptive mode gathered expert weights during the prompt");
+        const Gemma4CacheView layer1 = model.cache_view(1);
+        bool forced1 = true;
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (layer1.slot_of[100 + i] < 0) forced1 = false;
+        }
+        expect(forced1, "the adaptive set did not rank layer 1's forced experts into its slots");
+        const Gemma4CacheView layer2 = model.cache_view(2);
+        expect(layer2.slot_of[5] >= 0, "the adaptive set did not rank layer 2's forced expert into a slot");
+        model.logits().download(logits.data(), sizeof(float) * logits.size());
+        uint32_t pos = 32;
+        for (uint32_t step = 0; step < want; ++step) {
+            const int32_t id = argmax(logits);
+            adaptive.push_back(id);
+            if (step + 1 == want) break;
+            model.forward(id, pos++);
+            model.logits().download(logits.data(), sizeof(float) * logits.size());
+        }
+        std::printf("  adaptive: %llu slots (%.1f MB) in %.2f s, %u generated\n",
+                    static_cast<unsigned long long>(st.cpu_adaptive_experts),
+                    static_cast<double>(st.cpu_adaptive_bytes) / (1024.0 * 1024.0), st.phases.adaptive, want);
+    }
+
     bool ok = true;
     for (size_t i = 0; i < n_cases; ++i) {
         bool same = serial[i].size() == batched[i].size();
@@ -1935,6 +1979,16 @@ bool test_model(Device& device, const std::string& path) {
             std::printf("\n");
         } else {
             std::printf("  %u tokens: %zu generated ids match\n", lengths[i], batched[i].size());
+        }
+        if (lengths[i] == 32 && adaptive != serial[i]) {
+            ok = false;
+            std::printf("  32 tokens, adaptive: generated ids differ\n    serial :");
+            for (const int32_t id : serial[i]) std::printf(" %d", id);
+            std::printf("\n    adaptive:");
+            for (const int32_t id : adaptive) std::printf(" %d", id);
+            std::printf("\n");
+        } else if (lengths[i] == 32) {
+            std::printf("  32 tokens, adaptive: %zu generated ids match\n", adaptive.size());
         }
         if (cpu_batch[i] != serial[i]) {
             ok = false;
