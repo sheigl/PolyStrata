@@ -591,6 +591,7 @@ int main(int argc, char** argv) {
         "          [--temp T] [--top-k K] [--top-p P] [--min-p M] [--seed N] [--ctx N] [--device N]\n"
         "          [--ignore-eos] [--kv fp32|fp16]\n"
         "          [--expert-ram on|off] [--expert-ram-gb N] [--expert-vram-mib N]\n"
+        "          [--cpu-experts [--cpu-threads N]] [--expert-profile FILE] [--dump-expert-use FILE]\n"
         "          [--prompt-batch N] [--prefetch-experts N]\n"
         "          [--draft-model PATH] [--draft-vocab N] [--spec N] [--spec-follow]\n"
         "          [--spec-oracle] [--spec-corrupt N] [--spec-batched | --spec-sequential]\n"
@@ -684,6 +685,19 @@ int main(int argc, char** argv) {
             params.expert_ram_gb = std::strtod(value("--expert-ram-gb"), nullptr);
         } else if (a == "--expert-vram-mib") {
             params.expert_vram_mib = std::strtoull(value("--expert-vram-mib"), nullptr, 10);
+        } else if (a == "--cpu-experts") {
+            params.cpu_experts = true;
+        } else if (a == "--cpu-threads") {
+            const long v = std::strtol(value("--cpu-threads"), nullptr, 10);
+            if (v < 0 || v > 128) {
+                std::fprintf(stderr, "--cpu-threads wants 0 (the hardware's count) up to 128, not %ld\n", v);
+                return 2;
+            }
+            params.cpu_threads = static_cast<uint32_t>(v);
+        } else if (a == "--expert-profile") {
+            params.expert_profile = value("--expert-profile");
+        } else if (a == "--dump-expert-use") {
+            params.expert_use_out = value("--dump-expert-use");
         } else if (a == "--prefetch-experts") {
             const long v = std::strtol(value("--prefetch-experts"), nullptr, 10);
             if (v < 0 || v > 16) {
@@ -793,6 +807,22 @@ int main(int argc, char** argv) {
     }
     if (params.expert_ram_gb < 0.0) {
         std::fprintf(stderr, "--expert-ram-gb must not be negative\n");
+        return 2;
+    }
+    if (params.cpu_threads != 0 && !params.cpu_experts) {
+        std::fprintf(stderr, "--cpu-threads needs --cpu-experts\n");
+        return 2;
+    }
+    if (!params.expert_profile.empty() && !params.cpu_experts) {
+        std::fprintf(stderr, "--expert-profile chooses the CPU-miss tier's resident set; add --cpu-experts\n");
+        return 2;
+    }
+    if (params.cpu_experts && !params.expert_ram) {
+        std::fprintf(stderr, "--cpu-experts reads its misses from the host preload; leave --expert-ram on\n");
+        return 2;
+    }
+    if (params.cpu_experts && params.prompt_batch != 0) {
+        std::fprintf(stderr, "--cpu-experts is the serial decode path; run it with --prompt-batch 0\n");
         return 2;
     }
     if ((chat_mode || interactive) && !ids_in.empty()) {
@@ -991,9 +1021,19 @@ int main(int argc, char** argv) {
             const Gemma4Model::Stats& s = model.stats();
             const double mib = 1024.0 * 1024.0;
             if (s.expert_ram_bytes != 0) {
-                std::fprintf(stderr, "experts: %.1f GB preloaded into host RAM in %.1f s\n",
+                std::fprintf(stderr, "experts: %.1f GB preloaded into host RAM in %.1f s%s\n",
                              static_cast<double>(s.expert_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
-                             s.expert_ram_seconds);
+                             s.expert_ram_seconds,
+                             params.cpu_experts ? "; the CPU-miss tier computes every non-resident pick here" : "");
+                if (params.cpu_experts) {
+                    std::fprintf(stderr,
+                                 "CPU experts: %llu resident in the device caches (%.1f GiB in %.1f s), %d worker "
+                                 "threads; the resident set is frozen for the run%s\n",
+                                 static_cast<unsigned long long>(s.cpu_resident_experts),
+                                 static_cast<double>(s.cpu_resident_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                 s.cpu_resident_seconds, s.cpu_threads,
+                                 params.expert_profile.empty() ? "" : " (chosen by --expert-profile)");
+                }
             } else {
                 std::fprintf(stderr, "experts: --expert-ram off, every expert slice is a file read (S5's path)\n");
             }
@@ -1234,11 +1274,12 @@ int main(int argc, char** argv) {
             d.gather = a.gather - b.gather;
             d.experts = a.experts - b.experts;
             d.prefetch = a.prefetch - b.prefetch;
+            d.cpu = a.cpu - b.cpu;
             d.tail = a.tail - b.tail;
             d.head = a.head - b.head;
             return d;
         };
-        const auto print_phases = [](const char* what, const Gemma4Model::Stats::Phases& p, double attention,
+        const auto print_phases = [&](const char* what, const Gemma4Model::Stats::Phases& p, double attention,
                                      const TailPhases& tail, double model_tokens, double tail_tokens, double wall) {
             const double w = wall > 0.0 ? wall : 1.0;
             const double model_sum = p.layer_seq + p.front + p.ffn + attention + p.router + p.gather + p.experts +
@@ -1267,6 +1308,11 @@ int main(int argc, char** argv) {
                          1000.0 * p.experts / mt, 1000.0 * p.prefetch / mt, 1000.0 * p.tail / mt,
                          1000.0 * p.head / mt, 1000.0 * tail.logits / tt, 1000.0 * tail.sample / tt,
                          1000.0 * tail.print / tt);
+            if (params.cpu_experts) {
+                // A sub-interval of `experts`: the host products overlapped with the resident experts' submission.
+                std::fprintf(stderr, "stats: phases %s: of experts, CPU products %.2f s (%.1f ms a position)\n", what,
+                             p.cpu, 1000.0 * p.cpu / mt);
+            }
         };
         const Gemma4Model::Stats::Phases phases_load = model.stats().phases;
         const double attention_load = model.stats().attention_seconds;
@@ -1694,6 +1740,10 @@ int main(int argc, char** argv) {
         }
 
         if (!dump_text.empty()) write_file(dump_text, text_out);
+        if (!params.expert_use_out.empty()) {
+            model.write_expert_use(params.expert_use_out);
+            std::fprintf(stderr, "expert use: wrote %s\n", params.expert_use_out.c_str());
+        }
         if (!dump_ids.empty()) {
             std::string line;
             for (size_t i = 0; i < generated.size(); ++i) {
@@ -1767,6 +1817,22 @@ int main(int argc, char** argv) {
                              static_cast<double>(s.cache_hits) / positions,
                              static_cast<double>(s.cache_misses) / positions, expert_mb / positions,
                              static_cast<double>(s.copy_bytes) / (1024.0 * 1024.0) / positions);
+            }
+            if (params.cpu_experts) {
+                const double picks = static_cast<double>(s.cache_hits + s.cache_misses);
+                std::fprintf(stderr,
+                             "stats: CPU experts: %llu picks on the CPU, %llu on the card (%.1f%% resident), %.1f CPU "
+                             "experts and %.2f s on the host per position\n",
+                             static_cast<unsigned long long>(s.cpu_experts),
+                             static_cast<unsigned long long>(s.cache_hits),
+                             picks > 0 ? 100.0 * static_cast<double>(s.cache_hits) / picks : 0.0,
+                             static_cast<double>(s.cpu_experts) / positions, s.phases.cpu / positions);
+                std::fprintf(stderr,
+                             "stats: CPU experts: %llu resident experts (%.1f GiB) in the device caches, %.1f s of the "
+                             "load; no expert weight was gathered or copied in the run\n",
+                             static_cast<unsigned long long>(s.cpu_resident_experts),
+                             static_cast<double>(s.cpu_resident_bytes) / (1024.0 * 1024.0 * 1024.0),
+                             s.cpu_resident_seconds);
             }
             // W3 step 2: the prefetch's own accounting.  `prefetched_experts` is what was gathered ahead (right or
             // wrong); `prefetch_used` is the picks that found their expert already in the arena, i.e. the misses the

@@ -43,14 +43,27 @@ ctest --test-dir build-vulkan --output-on-failure  # see Tests below
 ./build-vulkan/strata_vulkan_gemma4_run --model GEMMA4-00001-of-00002.gguf \
     --prompt "The capital of France is" -n 16 --temp 0 --ignore-eos
 
+# The CPU-miss expert tier: resident experts stay on the card, every other pick is computed on the CPU from the
+# host preload, and no expert weight crosses PCIe for a miss.  A profile (the all-GPU run's per-expert pick counts)
+# chooses the resident set; without one each layer keeps its first slots.
+./build-vulkan/strata_vulkan_gemma4_run --model GEMMA4.gguf --prompt "The capital of France is" -n 128 \
+    --temp 0 --ignore-eos --stats --cpu-experts --expert-profile expert_use.txt
+# Where that profile comes from: any all-GPU run writes it.
+./build-vulkan/strata_vulkan_gemma4_run --model GEMMA4.gguf --prompt "The capital of France is" -n 128 \
+    --temp 0 --ignore-eos --dump-expert-use expert_use.txt
+
 # The same greedy text the golden files hold
 python3 engine/vulkan/tools/golden_check.py --model GEMMA4.gguf --llama-bin /path/to/llama.cpp/build/bin
+# The CPU tier's ids against the all-GPU path's (128 greedy and 64 sampled)
+python3 engine/vulkan/tools/cpu_experts_check.py --runner ./build-vulkan/strata_vulkan_gemma4_run --write-profile
 ```
 
 `strata_vulkan_gemma4_run` prints its usage line with every switch: `--prompt`, `--prompt-file`, `--tokens`, `-n`,
 `--temp`, `--top-k`, `--top-p`, `--min-p`, `--seed`, `--ctx`, `--device`, `--ignore-eos`, `--dump-text`, `--dump-ids`,
-`--dump-top`, `--stats`, `--expert-ram`, `--expert-ram-gb`, `--expert-vram-mib`, and the diagnostics `--dump-router`,
-`--dump-logits-bin` and `--force-expert`. docs/VULKAN.md says what each is for.
+`--dump-top`, `--stats`, `--expert-ram`, `--expert-ram-gb`, `--expert-vram-mib`, `--cpu-experts`, `--cpu-threads`,
+`--expert-profile`, `--dump-expert-use`, and the diagnostics `--dump-router`, `--dump-logits-bin` and `--force-expert`.
+docs/VULKAN.md says what each is for.  `--cpu-experts` is the serial decode path: it needs the host preload and
+refuses `--prompt-batch`, `--prefetch-experts` and `--spec`.
 
 Exit codes: 0 all checks match, 1 a mismatch or a refused request, 77 no Vulkan compute device or no subgroup
 arithmetic for the attention test. `--device N` picks a card; `STRATA_VK_VALIDATE=1` enables the validation layer
@@ -58,13 +71,15 @@ when it is installed.
 
 ## Tests
 
-`ctest` runs the kernel, reader, loop-plan, attention, sampler, expert-cache, scale, transfer and Gemma 4 kernel,
-attention and tokenizer tests, plus the W8 mmproj loader/image test, the W8 milestone-2 kernel checks and the
-standalone vision encoder. The Gemma 4 tokenizer test and the golden check need `STRATA_VK_MODEL`; the real vision,
+`ctest` runs the kernel, reader, loop-plan, attention, sampler, expert-cache, expert-profile, CPU-expert, scale,
+transfer and Gemma 4 kernel, attention and tokenizer tests, plus the W8 mmproj loader/image test, the W8 milestone-2
+kernel checks and the standalone vision encoder. The Gemma 4 tokenizer test and the golden check need `STRATA_VK_MODEL`; the real vision,
 kernel and encoder tests need `STRATA_VK_MMPROJ` (the image test also needs the three checked-in pictures); without
 those they return 77 and ctest reports them as skipped. The loader-refusal test is synthetic and always runs. The
 tests that need the card return 77 when there is no Vulkan compute device. The golden check is the slow one: **about
-two minutes** on the RX 580, because it generates four short texts one token at a time and compares every byte.
+two minutes** on the RX 580, because it generates four short texts one token at a time and compares every byte.  The
+CPU tier's parity check (`tools/cpu_experts_check.py`) runs four model loads and takes about two and a half minutes
+more; like the golden check it needs `STRATA_VK_MODEL`.
 
 ```sh
 STRATA_VK_MMPROJ=/path/mmproj.gguf ./build-vulkan/strata_vulkan_gemma4_vision_test

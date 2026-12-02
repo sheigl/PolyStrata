@@ -102,6 +102,17 @@ struct Gemma4Params {
     // batching).  The capacity is capped at kBatchRowsMax, and forward_batch refuses a call larger than it.
     uint32_t prompt_batch = 0;
 
+    // The CPU-miss expert tier (opt-in; off by default, and the default path stays byte for byte the all-GPU one).
+    // The resident experts stay in the layer's device cache; a pick that is not resident is computed on the CPU from
+    // the --expert-ram host preload, read-only, instead of being gathered and copied.  The device caches are filled
+    // once at load (with `expert_profile`'s most used experts, or the first `slots` experts when there is no profile)
+    // and frozen: the tier never fills, evicts or copies an expert during a run.  It is the serial decode path (--prompt-batch 0) and needs the host preload; --spec and
+    // --prefetch-experts are refused rather than run through an all-GPU assumption.
+    bool cpu_experts = false;
+    uint32_t cpu_threads = 0;   // the CPU product pool's threads; 0 uses the hardware's count
+    std::string expert_profile;   // a profile (--dump-expert-use's format) for the resident set; empty: experts 0..slots-1
+    std::string expert_use_out;   // write this run's per-(layer, expert) pick counts here; empty: do not count
+
     // Diagnostics, all off when empty (plan §9, VK4-S4-4).  `router_dump` writes one line per layer and position with
     // the router's 128 scaled scores, the eight ids the graph then used (after any force) and their weights;
     // `logits_dump` writes one record per forward with the position, the token and the softcapped logits as f32;
@@ -199,6 +210,16 @@ public:
         uint64_t previous_picks_seen = 0;
         uint64_t previous_picks_nonresident = 0;
 
+        // The CPU-miss tier: the experts loaded into the device caches at load (the frozen resident set), the picks
+        // computed on the CPU over the run, and the host time they took when phase_timing is on.  `cache_misses` keeps
+        // its meaning (a pick that was not resident); in this tier those misses are CPU products, not gathered bytes,
+        // so `gathered_bytes` and `copies` do not grow with them.
+        uint32_t cpu_threads = 0;
+        uint64_t cpu_resident_experts = 0;
+        uint64_t cpu_resident_bytes = 0;
+        double cpu_resident_seconds = 0.0;
+        uint64_t cpu_experts = 0;
+
         // W2: every layer's K and V buffers as allocated, in the run's format (fp32: 4 bytes a value, fp16: 2).
         uint64_t kv_bytes = 0;
 
@@ -219,6 +240,8 @@ public:
                                        // is inside them; the grouped path's rounds and scatter/sum finish are too)
             double prefetch = 0.0;     // W3 step 2: the host gather of the next layer's predicted experts, overlapped with
                                        // the expert submission - a sub-interval of `experts`, so it is not added again
+            double cpu = 0.0;          // the CPU-miss tier's host products, overlapped with the resident experts'
+                                       // submission - also a sub-interval of `experts`
             double tail = 0.0;         // batch graph: the tail submission (MoE norm, dense/MoE sum, post-FFN norm,
                                        // residual, layer scale)
             double head = 0.0;         // the final norm, the tied output matvec and the soft cap
@@ -248,6 +271,11 @@ public:
     Gemma4Model& operator=(Gemma4Model&&) noexcept;
     Gemma4Model(const Gemma4Model&) = delete;
     Gemma4Model& operator=(const Gemma4Model&) = delete;
+
+    // Writes the per-(layer, expert) pick counts this run recorded when Gemma4Params::expert_use_out was set, in the
+    // profile format ExpertProfile reads.  Throws when the run was not counting.  The runner calls it once after
+    // generation; the counts include every forwarded position's picks.
+    void write_expert_use(const std::string& path) const;
 
     // Runs one token at `pos`, leaving the vocabulary's logits (after the soft cap) in `logits()`.
     void forward(int32_t token, uint32_t pos);

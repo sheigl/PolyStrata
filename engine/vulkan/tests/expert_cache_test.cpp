@@ -194,6 +194,45 @@ void test_repeated_tokens_stay_hot() {
     check(cache.evictions() == 0, "a working set that fits is never evicted");
 }
 
+// The CPU-miss tier's resident set: preload() makes exactly those experts resident without a plan(), and a later
+// plan() sees them as hits.  A refused list changes nothing.
+void test_preload_resident_set() {
+    ExpertCache cache(8, 32);
+    cache.preload({7, 3, 20});
+    check(cache.slot_of(7) == 0 && cache.slot_of(3) == 1 && cache.slot_of(20) == 2, "preload places its list in slots");
+    check(cache.occupant(0) == 7 && cache.occupant(2) == 20 && cache.occupant(3) == -1, "preload leaves the rest free");
+    check(cache.hits() == 0 && cache.misses() == 0 && cache.evictions() == 0, "preload is not a token's plan");
+
+    bool threw = false;
+    try {
+        cache.preload({1, 1});
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    check(threw, "a duplicated resident expert throws");
+    threw = false;
+    try {
+        cache.preload({1, 32});
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    check(threw, "a resident expert outside the layer throws");
+    threw = false;
+    try {
+        cache.preload({0, 1, 2, 3, 4, 5, 6, 7, 8});
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    check(threw, "more residents than slots throws");
+    check(cache.slot_of(7) == 0 && cache.slot_of(3) == 1 && cache.slot_of(20) == 2, "a refused preload changes nothing");
+
+    const std::vector<ExpertCache::Choice>& choices = cache.plan({7, 3, 20, 0, 1, 2, 4, 5});
+    check(choices[0].hit && choices[0].slot == 0 && choices[1].hit && choices[1].slot == 1 && choices[2].hit &&
+              choices[2].slot == 2,
+          "the preloaded experts are plan hits in their slots");
+    check(!choices[3].hit && cache.evictions() == 0, "a new pick takes a free slot, never a resident one");
+}
+
 }  // namespace
 
 int main() {
@@ -207,6 +246,7 @@ int main() {
     test_too_few_slots_refuses();
     test_bad_expert_refuses();
     test_repeated_tokens_stay_hot();
+    test_preload_resident_set();
     if (failures != 0) {
         std::printf("%d expert cache check(s) failed\n", failures);
         return 1;

@@ -47,6 +47,12 @@ public:
     // overwritten by the next plan().
     const std::vector<Choice>& plan(const std::vector<int32_t>& picks);
 
+    // Places `experts[i]` in slot i as an already resident set, the way the CPU-miss tier's load fills its hot
+    // experts from the host preload: no hits, misses or evictions are counted, and plan() has not been called.  The
+    // list must be distinct expert ids, at most slots().  Throws std::logic_error on any other input and changes
+    // nothing then.  The CPU-miss path never calls plan() afterwards: its resident set is this one for the run.
+    void preload(const std::vector<int32_t>& experts);
+
     // Counters, cumulative since construction.  `plan_evictions` counts the last plan() only.
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }

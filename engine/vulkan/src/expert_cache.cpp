@@ -15,6 +15,34 @@ ExpertCache::ExpertCache(uint32_t slots, uint32_t n_expert)
       last_used_(slots, 0),
       in_picks_(n_expert, 0) {}
 
+void ExpertCache::preload(const std::vector<int32_t>& experts) {
+    if (experts.size() > slots_) {
+        throw std::logic_error("expert cache: " + std::to_string(experts.size()) + " resident experts for only " +
+                               std::to_string(slots_) + " slots");
+    }
+    std::vector<uint8_t> seen(n_expert_, 0);
+    for (const int32_t id : experts) {
+        if (id < 0 || static_cast<uint32_t>(id) >= n_expert_) {
+            throw std::logic_error("expert cache: expert " + std::to_string(id) + " is outside " +
+                                   std::to_string(n_expert_) + " experts");
+        }
+        if (seen[static_cast<size_t>(id)] != 0) {
+            throw std::logic_error("expert cache: expert " + std::to_string(id) + " is in the resident list twice");
+        }
+        seen[static_cast<size_t>(id)] = 1;
+    }
+    // Validated first, so a refused list leaves the previous residents alone.
+    std::fill(occupant_.begin(), occupant_.end(), -1);
+    std::fill(slot_of_.begin(), slot_of_.end(), -1);
+    std::fill(last_used_.begin(), last_used_.end(), 0);
+    for (size_t i = 0; i < experts.size(); ++i) {
+        const int32_t id = experts[i];
+        occupant_[i] = id;
+        slot_of_[static_cast<size_t>(id)] = static_cast<int32_t>(i);
+        last_used_[i] = ++tick_;
+    }
+}
+
 const std::vector<ExpertCache::Choice>& ExpertCache::plan(const std::vector<int32_t>& picks) {
     if (picks.size() > slots_) {
         throw std::logic_error("expert cache: " + std::to_string(picks.size()) + " picks for only " +

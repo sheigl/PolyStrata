@@ -609,6 +609,69 @@ sampled pair is 32 tokens. The prefetch was not tested with `--expert-ram off`, 
 ahead of time instead of host memory. No second queue was added, so option 3 is reasoned from the queue families and
 the per-layer dependency, not measured.
 
+### The CPU-miss expert tier
+
+`--cpu-experts` is an opt-in answer to the miss cost W3 measured. The device cache stays, but it is **frozen**: each
+layer's resident set is filled once at load from the host preload (the first `slots` experts, or the most used ones
+when `--expert-profile` names a profile) and never changes. A pick that is resident is the all-GPU path's matvec in
+its slot. A pick that is not is computed on the CPU from `--expert-ram`'s host copy - gate/up, tanh-GELU and down in
+the GGUF's own block formats (Q4_K, Q8_0, Q5_0, Q6_K and F32) - and is never gathered, copied, promoted or evicted.
+The host-preload/device-buffer invariant is the reason it is read-only: a CPU miss reads `Mat::row_ptr` (host RAM)
+and never a device buffer, the staging arena or the file; a null host pointer is a loader bug and throws instead of
+reading somewhere else.
+
+A layer with misses runs two submissions: the resident experts' matvecs are submitted with `sequence_end_async`, the
+host computes the misses on a bounded `std::thread` pool while that runs, `sequence_wait` ends the read, and a second
+submission copies the misses' 11 KiB outputs (never their weights) into `ey` and runs `moe_sum` over all eight picks
+in the router's order. A layer whose picks are all resident keeps the one submission and the all-GPU dispatches. The
+only PCIe traffic the tier adds is the load-time resident fill (5.2 GiB here, 7.5 s) and those small outputs.
+
+`--expert-profile FILE` chooses the resident set. The format is the reference engine's "layer expert count" lines
+(`engine/src/poly/engine.cpp:527-535`); any all-GPU run writes one with `--dump-expert-use FILE`. Without a profile
+each layer keeps experts 0..slots-1, which is deterministic but not hot: over a 128-token decode it left **35.5%** of
+the picks resident. The same run's profile left **95.0%**, and a profile from a different prompt left **68.3%**.
+
+Measured on the RX 580, 2026-12-01, one session on the shared card; the 128-token greedy prompt is "The capital of
+France is", `--temp 0 --ignore-eos`, and the ids are the gate:
+
+| Configuration | Resident | Wall | Per position | Generated |
+| --- | ---: | ---: | ---: | ---: |
+| all-GPU, warm cache | 89.9% | 20.38-23.35 s | 160-184 ms | 6.28-5.48 tok/s |
+| CPU, first-slots set | 35.5% | 23.25 s | 183 ms | 5.46 tok/s |
+| CPU, profile from another prompt | 68.3% | 17.71 s | 139 ms | 7.23 tok/s |
+| CPU, profile from the same prompt | 95.0% | 10.98-11.92 s | 86-94 ms | 11.56-10.66 tok/s |
+| CPU, same profile, `--expert-vram-mib 4700` | 92.4% | 11.40 s | 90 ms | 11.22 tok/s |
+
+The same-prompt profile is an upper bound rather than a fair predictor; the cross-prompt profile (7.23 tok/s) is the
+honest figure. The 64-token sampled decode (`--temp 0.8 --top-k 40 --top-p 0.95 --seed 1234`) went from 221 ms/position
+(4.59 tok/s) all-GPU to 110 ms (9.22 tok/s) with the same-prompt profile, 82.8% resident. The cold prompt is where the
+tier helps most: its 6 tokens took 0.69-0.77 s (7.8-8.7 tok/s) against 4.47-5.08 s (1.2-1.3 tok/s) all-GPU, because
+every first prompt token is a copy in the all-GPU path and a CPU product here. The phase table of the 95%-resident
+decode is layer 33.7 ms, gather 2.2, experts 40.9 (of which CPU products 18.8, overlapped), head 7.2 and logits
+download 8.7 ms.
+
+The tier adds no expert VRAM: the measured process held **7,842,304,000 bytes (7.30 GiB)** with the automatic budget,
+which is the all-GPU model + cache total plus the 90 KiB output buffer, and **7,074,058,240 bytes (6.59 GiB)** with
+`--expert-vram-mib 4700`, under the 7.5 GB ceiling. Load is 21-23 s instead of 16-17 s: the 5.2 GiB resident fill.
+
+**What was checked.** The CPU decoders are compared with independent double decodes of the GGUF block formulas, and
+the four-row products with four one-row products bit for bit; with `STRATA_VK_MODEL` the same checks run on real
+expert slices (Q4_K gate/up and Q8_0 down, experts 0 and 127), worst relative error **2.4e-6** and **3.9e-6**. The
+resident-set ranking has its own host test. The token ids are identical to the all-GPU path on a 128-token greedy
+decode and a 64-token sampled decode, with the first-slots set and with a profile (the ids diverged while a profile
+preload bug copied the wrong expert; that was caught by this test and fixed). The four golden texts are 4/4 with
+`--cpu-experts` and a profile, and the default all-GPU path is still 4/4. `ctest` with the model and the mmproj is
+**27/27** (25 passed, 2 draft/spec tests skipped), 580.38 s, including `tools/cpu_experts_check.py` (128 greedy and 64
+sampled, writing and using a profile) at 145.5 s.
+
+**Limits.** The tier is serial decode only: `--prompt-batch`, `--prefetch-experts` and `--spec` are refused rather
+than run through an all-GPU assumption, so a prompt is prefilled one token at a time. The resident set is static for
+the whole run; a profile is what makes it hot, and a per-prompt or evolving set is not implemented. CPU float
+arithmetic differs from the shaders, so a near-tie can flip; the tested prompts matched, but that is measured, not
+guaranteed (the project's golden rule is the generated text/ids). The pool used the hardware's 40 threads; no NUMA
+placement or vectorized four-row kernel was added. llama.cpp's CPU prefill and decode (60.14/20.38 tok/s in the
+handover) remain far ahead: this closes part of the Vulkan port's miss cost, not that gap.
+
 ### The golden rule: byte-exact text, not per-logit parity
 
 The acceptance test is the generated **text**, byte for byte, against a llama.cpp configuration that is stable under

@@ -32,6 +32,8 @@
 #include "embed_q6k.h"
 #include "embed_q6k_rows.h"
 #include "expert_cache.hpp"
+#include "expert_cpu.hpp"
+#include "expert_profile.hpp"
 #include "gemm_f32.h"
 #include "gemm_q4_k.h"
 #include "gemm_q5_0.h"
@@ -102,6 +104,20 @@ Kind kind_of(Type type, const std::string& name) {
         default:
             throw std::runtime_error("gemma4: " + name + " is " + gguf::type_name(type) +
                                      "; this port has no Vulkan matvec shader for that type");
+    }
+}
+
+// The CPU-miss tier's decoder for a weight type.  It has the kernels the story's formats need: the file's experts are
+// Q4_K gate/up and Q8_0 or Q5_0 down, and the tests add Q6_K and F32.
+CpuExpertType cpu_expert_type(Kind kind, const std::string& name) {
+    switch (kind) {
+        case kF32: return CpuExpertType::F32;
+        case kQ8_0: return CpuExpertType::Q8_0;
+        case kQ5_0: return CpuExpertType::Q5_0;
+        case kQ4_K: return CpuExpertType::Q4_K;
+        case kQ6_K: return CpuExpertType::Q6_K;
+        default:
+            throw std::runtime_error("gemma4: " + name + " has no CPU expert kernel (Q4_0 is not one of its formats)");
     }
 }
 
@@ -522,6 +538,22 @@ struct Gemma4Model::Impl {
     std::vector<std::vector<int32_t>> prefetch_pos_;
     std::vector<std::vector<int32_t>> last_picks_;
 
+    // The CPU-miss tier (opt-in; all defaults off).  `cpu_pool_` is the bounded worker pool, `cpu_x` the one layer's
+    // downloaded MoE input, `cpu_out` the misses' outputs in miss order, and `cpu_positions` the pick positions those
+    // misses occupy, so the copy back into `ey` is in the model's top-k order.  `cpu_out_buf` is the host-visible
+    // source of those copies; it is the only PCIe traffic the tier adds, and it is the outputs (11 KiB a miss), never
+    // the expert weights.  `cpu_threads_` is the pool's size (0 when off).
+    bool cpu_experts_ = false;
+    int cpu_threads_ = 0;
+    std::unique_ptr<CpuExpertPool> cpu_pool_;
+    std::vector<float> cpu_x;
+    std::vector<float> cpu_out;
+    std::vector<CpuExpertRows> cpu_misses;
+    std::vector<uint32_t> cpu_positions;
+    Buffer cpu_out_buf;
+    ExpertProfile profile_;     // the resident set's ranking when --expert-profile was given
+    ExpertProfile run_use_;     // this run's counts when --dump-expert-use was given (layers() == 0 otherwise)
+
     // The one persistent host-visible staging arena the expert slices are gathered into: room for the largest layer's
     // gathered gate/up tensor at `staging_gu_off` and its gathered down tensor at `staging_down_off`, both 16-byte
     // aligned.  It is allocated once at load and refilled with memcpy through its mapping; the copies into the slots
@@ -618,7 +650,13 @@ struct Gemma4Model::Impl {
     // previous layer's expert sequence is in flight.  A no-op when the flag is off, the layer has no cache, or no
     // expert has been picked yet.
     void prefetch_experts_for(uint32_t il, Layer& L, const Buffer& arena);
+    // The CPU-miss tier's half of the expert path: place this token's picks (resident or CPU), compute nothing but the
+    // resident ones on the card, and mix the CPU outputs into ey before moe_sum.  All three are no-ops off the tier.
+    void stage_experts_cpu(Layer& L, const std::vector<int32_t>& picked);
+    void layer_experts_cpu_hits(Layer& L);
+    void preload_cpu_residents();
     void layer_tail(Layer& L);
+    void layer_moe_sum(Layer& L);
     void layer_tail_batch(Layer& L, uint32_t n);
     void layer_experts_batch(Layer& L, uint32_t t, const std::vector<int32_t>& picked,
                              const std::vector<float>& weights);
@@ -1205,9 +1243,23 @@ void Gemma4Model::Impl::prefetch_experts_for(uint32_t il, Layer& L, const Buffer
     stats.arena_fills += 1;
 }
 
-// The experts' matvecs, their weighted sum, and the tail: two norms and an add, then the layer's scale.  §10 step 4.
-// The rows a pick's matvecs read are its slot's: gate at slot*1408, up at slot*1408 + 704, down at slot*2816 (the
-// layer's own row counts), while the per-pick output buffers stay indexed by the pick's position e.
+// The weighted sum of the picks in the router's order, then the tail: two norms and an add, the residual and the
+// layer's scale.  §10 step 4.  It is its own method because the CPU-miss tier fills the misses' ey rows between the
+// resident experts' matvecs and this sum (see graph_serial).
+void Gemma4Model::Impl::layer_moe_sum(Layer& L) {
+    const PushMoeSum sum{n_embd, n_used};
+    dev->sequence_dispatch(kn_sum, {&ey, &wts, &fo}, &sum, sizeof(sum), (n_embd + 255) / 256);
+
+    rms(fo, L.post_ffw_norm_2, cur);
+    add(cur, mlpn, cur);
+    rms(cur, L.post_ffw_norm, fo);
+    add(r, fo, r);
+    scale_stream(r, L.out_scale);
+}
+
+// The experts' matvecs, their weighted sum, and the tail.  The rows a pick's matvecs read are its slot's: gate at
+// slot*1408, up at slot*1408 + 704, down at slot*2816 (the layer's own row counts), while the per-pick output buffers
+// stay indexed by the pick's position e.
 void Gemma4Model::Impl::layer_tail(Layer& L) {
     const bool cached = L.cache.slots() != 0;
     const Buffer& gu_device = cached ? L.cache_gu : gu_slots[L.gu_slot].device;
@@ -1222,14 +1274,120 @@ void Gemma4Model::Impl::layer_tail(Layer& L) {
     for (uint32_t e = 0; e < n_used; ++e) {
         mv(down_device, L.down.kind, L.down.k, eh, ey, n_embd, pick_slot[e] * L.down.rows, e * e_ff, e * n_embd);
     }
-    const PushMoeSum sum{n_embd, n_used};
-    dev->sequence_dispatch(kn_sum, {&ey, &wts, &fo}, &sum, sizeof(sum), (n_embd + 255) / 256);
+    layer_moe_sum(L);
+}
 
-    rms(fo, L.post_ffw_norm_2, cur);
-    add(cur, mlpn, cur);
-    rms(cur, L.post_ffw_norm, fo);
-    add(r, fo, r);
-    scale_stream(r, L.out_scale);
+// The CPU-miss tier's hot set, loaded once: each layer's `slots` resident experts (the profile's most used ones, or
+// experts 0..slots-1 without a profile) are copied from the host preload into that layer's device slots, and
+// ExpertCache::preload records them as resident.  The set is frozen for the run.  The
+// picks outside it are the tier's CPU misses; they are never gathered, copied, promoted or evicted, so the only expert
+// bytes that cross PCIe are these load-time residents.  A layer without a device cache keeps its (unused) S5 layout
+// and has no residents: every pick is a CPU miss.
+void Gemma4Model::Impl::preload_cpu_residents() {
+    const auto started = std::chrono::steady_clock::now();
+    cpu_out_buf = dev_buffer(sizeof(float) * n_used * n_embd + kPad, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    stats.staging_allocations += 1;
+    for (Layer& L : stack) {
+        const uint32_t slots = L.cache.slots();
+        if (slots == 0) continue;
+        const uint32_t resident = std::min<uint32_t>(slots, n_expert);
+        const uint32_t il = static_cast<uint32_t>(&L - stack.data());
+        std::vector<int32_t> ids = profile_.layers() != 0 ? profile_.top(il, resident) : std::vector<int32_t>();
+        if (ids.empty()) {
+            ids.resize(resident);
+            for (uint32_t s = 0; s < resident; ++s) ids[s] = static_cast<int32_t>(s);
+        }
+        L.cache.preload(ids);
+        const uint64_t gu_bytes = L.gu.expert_bytes();
+        const uint64_t down_bytes = L.down.expert_bytes();
+        auto* base = static_cast<uint8_t*>(staging.mapped());
+        for (uint32_t first = 0; first < resident; first += n_used) {
+            const uint32_t count = std::min(n_used, resident - first);
+            for (uint32_t k = 0; k < count; ++k) {
+                gather_expert(L, static_cast<uint32_t>(ids[first + k]),
+                              base + staging_gu_off + static_cast<uint64_t>(k) * gu_bytes,
+                              base + staging_down_off + static_cast<uint64_t>(k) * down_bytes);
+            }
+            dev->sequence_begin();
+            for (uint32_t k = 0; k < count; ++k) {
+                dev->sequence_copy(staging, staging_gu_off + static_cast<uint64_t>(k) * gu_bytes, L.cache_gu,
+                                   static_cast<uint64_t>(first + k) * gu_bytes, gu_bytes);
+                dev->sequence_copy(staging, staging_down_off + static_cast<uint64_t>(k) * down_bytes, L.cache_down,
+                                   static_cast<uint64_t>(first + k) * down_bytes, down_bytes);
+            }
+            dev->sequence_end();
+            stats.cpu_resident_bytes += static_cast<uint64_t>(count) * (gu_bytes + down_bytes);
+        }
+        stats.cpu_resident_experts += resident;
+    }
+    stats.cpu_resident_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::fprintf(stderr,
+                 "gemma4: CPU experts: %llu resident experts (%.1f GiB) copied into the device caches in %.1f s; the "
+                 "set is frozen, and every other pick is computed here\n",
+                 static_cast<unsigned long long>(stats.cpu_resident_experts),
+                 static_cast<double>(stats.cpu_resident_bytes) / (1024.0 * 1024.0 * 1024.0),
+                 stats.cpu_resident_seconds);
+}
+
+// One token's picks for the CPU-miss tier.  The cache is read, never planned: slot_of() says which picks are
+// resident (a GPU matvec in that slot, exactly the all-GPU path's hit), and every other pick is appended to
+// cpu_misses as pointers into the host preload.  Nothing is gathered into the arena, no slot is chosen, filled or
+// evicted, and no expert byte moves over PCIe.  The host-preload/device-buffer invariant: a CPU miss reads
+// L.gu.row_ptr / L.down.row_ptr (--expert-ram's host copy) and never a device buffer, the mapped staging arena or the
+// file; a null pointer is a loader bug and throws here rather than reading somewhere else.
+void Gemma4Model::Impl::stage_experts_cpu(Layer& L, const std::vector<int32_t>& picked) {
+    cpu_misses.clear();
+    const uint32_t slots = L.cache.slots();
+    uint32_t misses = 0;
+    for (uint32_t e = 0; e < n_used; ++e) {
+        const uint32_t id = static_cast<uint32_t>(picked[e]);
+        if (id >= n_expert) {
+            throw std::runtime_error("gemma4: the router picked expert " + std::to_string(id));
+        }
+        const int32_t slot = slots == 0 ? -1 : L.cache.slot_of(id);
+        if (slot >= 0) {
+            pick_slot[e] = static_cast<uint32_t>(slot);
+            pick_miss[e] = 0;
+            continue;
+        }
+        pick_slot[e] = 0;   // a miss has no slot; layer_experts_cpu_hits never reads it
+        pick_miss[e] = 1;
+        const uint8_t* gate_up = L.gu.row_ptr(id * L.gu.rows);
+        const uint8_t* down = L.down.row_ptr(id * L.down.rows);
+        if (gate_up == nullptr || down == nullptr) {
+            throw std::runtime_error("gemma4: CPU experts need the host preload, and layer " +
+                                     std::to_string(&L - stack.data()) + " has no host copy of its experts");
+        }
+        cpu_misses.push_back({gate_up, down});
+        cpu_positions[misses] = e;
+        ++misses;
+    }
+    stats.cache_hits += n_used - misses;
+    stats.cache_misses += misses;
+    // Deliberately no gathered_bytes and no arena_fills: the misses sent no expert weights anywhere.
+}
+
+// The resident picks' gate/up and down matvecs and the GeGLU that joins them; a CPU miss has no dispatch here, and
+// layer_moe_sum() later reads its output from the host.  The dispatch order and the slot arithmetic are layer_tail's,
+// so a resident expert computes exactly the value the all-GPU path computes.
+void Gemma4Model::Impl::layer_experts_cpu_hits(Layer& L) {
+    uint32_t hits = 0;
+    for (uint32_t e = 0; e < n_used; ++e) hits += pick_miss[e] == 0 ? 1u : 0u;
+    if (hits == 0) return;   // only misses: the first submission has no work at all
+    const Buffer& gu_device = L.cache_gu;
+    const Buffer& down_device = L.cache_down;
+    for (uint32_t e = 0; e < n_used; ++e) {
+        if (pick_miss[e] != 0) continue;
+        const uint32_t slot = pick_slot[e];
+        mv(gu_device, L.gu.kind, L.gu.k, xn2, eg, e_ff, slot * L.gu.rows, 0, e * e_ff);
+        mv(gu_device, L.gu.kind, L.gu.k, xn2, eu, e_ff, slot * L.gu.rows + e_ff, 0, e * e_ff);
+    }
+    const PushGeglu geglu{n_used * e_ff};
+    dev->sequence_dispatch(kn_geglu, {&eg, &eu, &eh}, &geglu, sizeof(geglu), (n_used * e_ff + 255) / 256);
+    for (uint32_t e = 0; e < n_used; ++e) {
+        if (pick_miss[e] != 0) continue;
+        mv(down_device, L.down.kind, L.down.k, eh, ey, n_embd, pick_slot[e] * L.down.rows, e * e_ff, e * n_embd);
+    }
 }
 
 // W1: one token's routed experts inside a batch call.  The staging, the slot copies, the eight picks' matvecs, GeGLU,
@@ -1473,6 +1631,13 @@ void Gemma4Model::Impl::dump_logits(uint32_t pos, uint32_t token) {
     std::fflush(logits_out);
 }
 
+void Gemma4Model::write_expert_use(const std::string& path) const {
+    if (impl_->run_use_.layers() == 0) {
+        throw std::runtime_error("gemma4: expert use was not counted in this run (set --dump-expert-use at load)");
+    }
+    impl_->run_use_.write(path);
+}
+
 Gemma4Model::Gemma4Model(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Gemma4Model::~Gemma4Model() = default;
 Gemma4Model::Gemma4Model(Gemma4Model&&) noexcept = default;
@@ -1510,6 +1675,46 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     if (m.prefetch_experts_ > 16) {
         throw std::runtime_error("gemma4: --prefetch-experts " + std::to_string(m.prefetch_experts_) +
                                  " is above 16, the most a layer's two arenas hold besides its picks");
+    }
+    m.cpu_experts_ = params.cpu_experts;
+    if (m.cpu_experts_) {
+        // The tier is a serial-decode shape: the batched prompt path stages misses on the card as before, and the
+        // prefetch and speculation paths have their own all-GPU assumptions.  Refuse the combinations rather than run
+        // a path whose numbers the tier did not change.
+        if (params.prompt_batch != 0) {
+            throw std::runtime_error("gemma4: --cpu-experts is the serial decode path; run it with --prompt-batch 0");
+        }
+        if (m.prefetch_experts_ != 0) {
+            throw std::runtime_error("gemma4: --cpu-experts does not use --prefetch-experts; the CPU misses need no "
+                                     "expert prefetch");
+        }
+        if (m.spec_rows_ != 0) {
+            throw std::runtime_error("gemma4: --cpu-experts does not use --spec; the speculative path is all-GPU");
+        }
+        const int requested = static_cast<int>(params.cpu_threads);
+        if (requested < 0 || requested > 128) {
+            throw std::runtime_error("gemma4: --cpu-threads " + std::to_string(requested) +
+                                     " is outside 0..128 (0 uses the hardware's thread count)");
+        }
+        const int hardware = static_cast<int>(std::thread::hardware_concurrency());
+        m.cpu_threads_ = requested != 0 ? requested : std::max(1, hardware);
+        m.stats.cpu_threads = static_cast<uint32_t>(m.cpu_threads_);
+        m.cpu_pool_ = std::make_unique<CpuExpertPool>(m.cpu_threads_);
+        m.cpu_x.assign(m.n_embd, 0.0f);
+        m.cpu_positions.assign(m.n_used, 0);
+    }
+    if (!params.expert_use_out.empty()) m.run_use_ = ExpertProfile(m.n_layers, m.n_expert);
+    if (!params.expert_profile.empty()) {
+        if (!m.cpu_experts_) {
+            throw std::runtime_error("gemma4: --expert-profile chooses the CPU-miss tier's resident set; add "
+                                     "--cpu-experts");
+        }
+        m.profile_ = ExpertProfile(m.n_layers, m.n_expert);
+        try {
+            m.profile_.read(params.expert_profile);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("gemma4: --expert-profile: ") + error.what());
+        }
     }
     if (m.n_layers == 0 || m.n_embd == 0 || m.n_ff == 0 || m.e_ff == 0 || m.n_expert == 0 || m.n_used == 0 ||
         m.window == 0) {
@@ -1599,6 +1804,9 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     // names the figure and the flag instead of failing halfway through as an allocation error.  --expert-ram off keeps
     // exactly S5's path: every pick is a file read into a fresh vector.
     m.preload_experts = params.expert_ram;
+    if (m.cpu_experts_ && !m.preload_experts) {
+        throw std::runtime_error("gemma4: --cpu-experts reads the misses from the host preload; leave --expert-ram on");
+    }
     if (params.expert_ram && params.expert_ram_gb < 0.0) {
         throw std::runtime_error("gemma4: --expert-ram-gb is negative; it is the host RAM the expert preload may use");
     }
@@ -1824,6 +2032,19 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
         m.stats.kv_bytes += 2 * kv_bytes;
         // The caches are not zeroed: qk_rope writes row `pos` (or pos % window) before any attention reads it, and
         // every row the attention reads at `pos` was written by an earlier position of the same sequence.
+    }
+
+    // The CPU-miss tier can only serve a file whose expert types and row sizes it decodes; name a mismatch here
+    // rather than on the first token that misses.
+    if (m.cpu_experts_) {
+        for (const Layer& L : m.stack) {
+            const CpuExpertType gu_type = cpu_expert_type(L.gu.kind, "ffn_gate_up_exps.weight");
+            const CpuExpertType down_type = cpu_expert_type(L.down.kind, "ffn_down_exps.weight");
+            if (cpu_expert_row_bytes(gu_type, m.n_embd) != L.gu.row_bytes ||
+                cpu_expert_row_bytes(down_type, m.e_ff) != L.down.row_bytes) {
+                throw std::runtime_error("gemma4: the CPU expert row sizes disagree with the file's expert tensors");
+            }
+        }
     }
 
     // --- the working buffers, sized for the widest layer type
@@ -2154,6 +2375,10 @@ Gemma4Model Gemma4Model::load(const File& file, Device& device, const Gemma4Para
     m.pick_miss.assign(m.n_used, 0);
     m.pick_arena.assign(m.n_used, 0);
 
+    // The CPU-miss tier's hot set: fill each layer's slots once from the host preload and freeze the set.  This is
+    // load time and one transfer per resident expert; a token's misses never send expert weights.
+    if (m.cpu_experts_) m.preload_cpu_residents();
+
     // Every matvec pipeline now, not on the first token that needs it: a pipeline is built once per (type, k) and
     // there is no reason to create one inside a token's graph.
     m.matvec(m.emb.kind, m.emb.k);
@@ -2229,6 +2454,12 @@ void Gemma4Model::Impl::graph_serial(int32_t token, uint32_t pos) {
             router_logits.download(scores.data(), sizeof(float) * n_expert);
             dump_router(pos, il, picked, weights, scores);
         }
+        if (run_use_.layers() != 0) {
+            for (uint32_t e = 0; e < n_used; ++e) {
+                const uint32_t id = static_cast<uint32_t>(picked[e]);
+                if (id < n_expert) run_use_.add(il, id);
+            }
+        }
 
         // W3 step 2's predictor inputs (only when the flag is on, so the default path allocates and writes nothing):
         // every pick counts towards the layer's frequency profile, and the list is kept so the prefetch can report
@@ -2239,6 +2470,59 @@ void Gemma4Model::Impl::graph_serial(int32_t token, uint32_t pos) {
                 if (id < n_expert) expert_use_[il][id] += 1;
             }
             last_picks_[il] = picked;
+        }
+
+        // The CPU-miss tier's one token.  The resident picks stay the all-GPU path's matvecs; each miss is a CPU
+        // product from the host preload, submitted against the resident work through the asynchronous pair.  There is
+        // no gather and no slot copy: stage_experts_cpu() only reads the cache's residency and the host pointers.
+        if (cpu_experts_) {
+            const auto t_gather = timing ? std::chrono::steady_clock::now() : none;
+            stage_experts_cpu(L, picked);
+            if (!cpu_misses.empty()) xn2.download(cpu_x.data(), sizeof(float) * n_embd);
+            if (timing) stats.phases.gather += elapsed_since(t_gather);
+            const auto t_experts = timing ? std::chrono::steady_clock::now() : none;
+            if (cpu_misses.empty()) {
+                // Every pick is resident: one submission with the all-GPU dispatches and no copy at all.
+                dev->sequence_begin();
+                layer_experts_cpu_hits(L);
+                layer_moe_sum(L);
+                dev->sequence_end();
+                stats.sequences += 1;
+            } else {
+                // The resident experts' submission first, then the CPU products while it runs, then the misses'
+                // outputs into ey and one submission that sums all eight in top-k order and runs the tail.
+                dev->sequence_begin();
+                layer_experts_cpu_hits(L);
+                dev->sequence_end_async();
+                const auto t_cpu = timing ? std::chrono::steady_clock::now() : none;
+                try {
+                    cpu_expert_misses(*cpu_pool_, cpu_expert_type(L.gu.kind, "ffn_gate_up_exps.weight"),
+                                      cpu_expert_type(L.down.kind, "ffn_down_exps.weight"), n_embd, e_ff,
+                                      cpu_x.data(), cpu_misses, cpu_out);
+                } catch (...) {
+                    dev->sequence_wait();
+                    throw;
+                }
+                const size_t misses = cpu_misses.size();
+                if (timing) stats.phases.cpu += elapsed_since(t_cpu);
+                stats.cpu_experts += misses;
+                dev->sequence_wait();
+                float* const dst = static_cast<float*>(cpu_out_buf.mapped());
+                std::memcpy(dst, cpu_out.data(), cpu_out.size() * sizeof(float));
+                dev->sequence_begin();
+                for (size_t m = 0; m < misses; ++m) {
+                    const uint32_t at = cpu_positions[m];
+                    dev->sequence_copy(cpu_out_buf, m * n_embd * sizeof(float), ey, at * n_embd * sizeof(float),
+                                       n_embd * sizeof(float));
+                    stats.copies += 1;
+                    stats.copy_bytes += n_embd * sizeof(float);
+                }
+                layer_moe_sum(L);
+                dev->sequence_end();
+                stats.sequences += 2;
+            }
+            if (timing) stats.phases.experts += elapsed_since(t_experts);
+            continue;
         }
 
         // Layer il reads arena il%2 when the prefetch is on; the other one was filled for il+1 while il-1 ran.
@@ -2368,6 +2652,14 @@ void Gemma4Model::Impl::graph_batch(const int32_t* tokens, uint32_t pos0, uint32
                 std::fprintf(stderr, "route force: pos %u layer %u slot %u: %d -> %u\n", pos, il, force.slot, id,
                              force.expert);
                 id = static_cast<int32_t>(force.expert);
+            }
+        }
+        if (run_use_.layers() != 0) {
+            for (uint32_t t = 0; t < n; ++t) {
+                for (uint32_t e = 0; e < n_used; ++e) {
+                    const uint32_t id = static_cast<uint32_t>(picked[t * n_used + e]);
+                    if (id < n_expert) run_use_.add(il, id);
+                }
             }
         }
         if (prefetch_experts_ != 0) {

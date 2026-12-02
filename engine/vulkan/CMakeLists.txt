@@ -51,7 +51,8 @@ foreach(shader ${STRATA_VK_SHADERS})
 endforeach()
 
 add_library(strata_vulkan STATIC src/runtime.cpp src/gguf.cpp src/loop.cpp src/kv_cache.cpp src/tokenizer.cpp
-    src/gemma4_tokenizer.cpp src/gemma4_chat.cpp src/sampler.cpp src/expert_cache.cpp src/moe_rows.cpp)
+    src/gemma4_tokenizer.cpp src/gemma4_chat.cpp src/sampler.cpp src/expert_cache.cpp src/moe_rows.cpp
+    src/expert_cpu.cpp src/expert_profile.cpp)
 target_include_directories(strata_vulkan PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # Gemma 4's model module: the weights, the buffers and the one-token graph, over the shaders above.  It is its own
@@ -131,6 +132,21 @@ if(STRATA_VULKAN_BUILD_TESTS)
   add_executable(strata_vulkan_expert_cache_test tests/expert_cache_test.cpp)
   target_link_libraries(strata_vulkan_expert_cache_test PRIVATE strata_vulkan)
   add_test(NAME strata_vulkan_expert_cache_test COMMAND strata_vulkan_expert_cache_test)
+
+  # The CPU-miss expert tier's kernels (src/expert_cpu.cpp): the GGUF block decoders, the four-row product and the whole
+  # gate/up/GeGLU/down expert against independent double decodes.  With STRATA_VK_MODEL set it also reads real expert
+  # slices from the file and checks them the same way; host-only, so it always runs.
+  add_executable(strata_vulkan_expert_cpu_test tests/expert_cpu_test.cpp)
+  target_link_libraries(strata_vulkan_expert_cpu_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_expert_cpu_test COMMAND strata_vulkan_expert_cpu_test)
+  set_tests_properties(strata_vulkan_expert_cpu_test PROPERTIES TIMEOUT 600)
+
+  # The CPU-miss tier's resident-set ranking (src/expert_profile.cpp): the reference's "layer expert count" format,
+  # the top-N order with ties, and the refusals.  Host-only, so it always runs.
+  add_executable(strata_vulkan_expert_profile_test tests/expert_profile_test.cpp)
+  target_link_libraries(strata_vulkan_expert_profile_test PRIVATE strata_vulkan)
+  add_test(NAME strata_vulkan_expert_profile_test COMMAND strata_vulkan_expert_profile_test)
+  set_tests_properties(strata_vulkan_expert_profile_test PROPERTIES TIMEOUT 300)
 
   # W5's chat formatter (src/gemma4_chat.cpp) against the strings llama.cpp's own template renderer produced, byte for
   # byte (tests/golden/chat_*.txt; tools/chat_golden.py records the reference command).  The formatter, the
@@ -245,6 +261,14 @@ if(STRATA_VULKAN_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/golden_check.py
                      --runner $<TARGET_FILE:strata_vulkan_gemma4_run>)
     set_tests_properties(strata_vulkan_golden_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+
+    # The CPU-miss expert tier's ids against the all-GPU path's: a 128-token greedy and a 64-token sampled decode,
+    # with a profile written by the all-GPU greedy run so the resident-set path is covered.  Needs the model and
+    # skips 77 without it.
+    add_test(NAME strata_vulkan_cpu_experts_check
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/cpu_experts_check.py
+                     --runner $<TARGET_FILE:strata_vulkan_gemma4_run> --write-profile)
+    set_tests_properties(strata_vulkan_cpu_experts_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 
     # W4b-2: a stop picked inside a speculative window must not forward the post-stop draft row.  It needs both the
     # target and the draft (STRATA_VK_MODEL/STRATA_VK_DRAFT) and skips 77 without them.
