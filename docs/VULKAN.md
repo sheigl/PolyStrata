@@ -737,6 +737,47 @@ greedy and 64 sampled ids match the all-GPU path; the default text goldens remai
 **7,842,267,136 bytes (7.30 GiB)** with the automatic budget and adds no device buffer.
 
 
+#### The AVX-512 CPU expert kernel (workstream B)
+
+The Q4_K/Q8_0/Q5_0/Q6_K/F32 products have an AVX-512 kernel beside the scalar one.  One weight row is dequantized
+once into a 32- or 256-float block, then up to four activation rows are accumulated in 16 float lanes each.  The
+public `cpu_expert_dot`, `cpu_expert_dot4` and `cpu_expert_dot_row` dispatch on
+`__builtin_cpu_supports("avx512f"/"avx512bw"/"avx512vl"/"fma")`; the scalar functions stay exported and are the
+fallback on every other CPU.  The target attribute means no `-march=native` is needed and the binary runs on a CPU
+without AVX-512; no AVX2-specific kernel was added, so an AVX2-only CPU uses the scalar fallback.  The SIMD lane order
+is not the scalar order: the dot-level comparison is within **2e-5** relative (no dot exceeded it), the full synthetic
+F32 expert within **2.75e-4 / 2478 ulp** (tolerance 3e-4; the 128-term down sum amplifies the per-dot difference), and
+the real Q4_K/Q8_0 slices within **7.6e-7 / 1.0e-6** of the double reference.
+
+Microbenchmark on the Xeon Silver 4210 (`strata_vulkan_expert_cpu_test --bench`, synthetic blocks at the model's k):
+
+| Shape | Scalar | AVX-512 | Speedup |
+| --- | ---: | ---: | ---: |
+| Q4_K gate/up, 4 weight rows (serial dot4) | 15,584 ns (3,896 ns/row) | 14,402 ns (3,600 ns/row) | 0.66-1.08x (run-dependent; no real gain) |
+| Q4_K gate/up, 1 weight row x 4 compact rows (batch) | 8,223 ns (2,056 ns/row) | 4,412 ns (1,103 ns/row) | 1.86x |
+| Q8_0 down, 4 weight rows (serial dot4) | 3,650 ns (913 ns/row) | 2,136 ns (534 ns/row) | 1.71x |
+| Q8_0 down, 1 weight row x 4 compact rows (batch) | 1,776 ns (444 ns/row) | 639 ns (160 ns/row) | 2.78x |
+
+The 1,022-token prompt (same prompt and profiles as the CPU-tier table):
+
+| Configuration | Scalar | AVX-512 | CPU product |
+| --- | ---: | ---: | ---: |
+| batch 256, same-prompt profile | 43.69 s (23.39 tok/s) | 43.21 s (23.65) | 8.84 -> 6.34 s |
+| batch 256, cross-prompt profile | 67.48 s (15.14) | 58.65 s (17.43) | 39.64 -> 31.92 s |
+| batch 32, same-prompt profile | 60.57 s (16.87) | 54.23 s (18.85) | 25.71 -> 18.93 s |
+| batch 32, cross-prompt profile | 90.69 s (11.27) | 76.11 s (13.43) | 59.01 -> 42.88 s |
+
+At `--cpu-threads 32` the prompt measured 23.77/17.45 tok/s at batch 256 (same/cross profiles) and 19.04/13.61 at
+batch 32, with CPU products 6.25/32.01 s and 18.37/43.05 s: 0.2-1.4% faster than the 40-thread default.  The 128
+greedy decode sweep is 8/16/20/32/40 = 5.05/6.70/7.23/7.98/7.83 tok/s (CPU products 124.5/81.9/71.5/57.4/58.4 ms);
+32 remains the measured best.  The decode: 128 greedy 7.40 -> 7.98 tok/s at 32 threads (7.30 -> 7.83 at 40); 64 sampled 7.52 -> 7.43 at 32 (within run variance;
+CPU products 74.9 -> 69.7 ms) and 7.05 -> 7.35 at 40; the decode CPU products fall from 65.3/66.7 to 57.4/58.4 ms.  The gain is modest where the scalar dequantizer still dominates (the serial Q4_K dot4 shape measured 0.66-1.08x across
+two runs, i.e. no real gain) and where the CPU product is hidden by the resident GPU submission (the batch-256
+same-prompt wall moves 1%);
+the batch compact shape and the batch-32 wall gain 10-19%.  The full `ctest` with the model and the mmproj is
+**27/27** (25 passed, 2 skipped), 1060.32 s (batch test 347 s, parity 514 s).  Remaining: an AVX2 kernel, a vectorized
+Q4_K/Q6_K dequantizer, and the dense FFN/front.
+
 The tier adds no expert VRAM. The serial decode's automatic-budget process held **7,842,304,000 bytes (7.30 GiB)**
 and its `--expert-vram-mib 4700` run **7,074,058,240 bytes (6.59 GiB)**. The batched prompt's automatic-budget process
 held **7,839,371,264 bytes (7.30 GiB)**: its own buffers are in the model's total (2,333 MiB at batch 256) and the CPU
@@ -745,8 +786,9 @@ tier adds no device buffer, reusing the staging arena for the misses' outputs. T
 tok/s. The adaptive run held **7,842,267,136 bytes (7.30 GiB)** with the automatic budget; it adds no device buffer
 (the same cache slots, the staging arena and model buffers). Load is 21-24 s instead of 16-17 s: the 5.2 GiB resident fill.
 
-**What was checked.** The CPU decoders are compared with independent double decodes of the GGUF block formulas, and
-the four-row products with four one-row products bit for bit; with `STRATA_VK_MODEL` the same checks run on real
+**What was checked.** The CPU decoders are compared with independent double decodes of the GGUF block formulas, the
+dispatched SIMD products against the scalar products within the stated relative/ulp tolerance (2e-5 for a dot, 3e-4
+for the full expert), and with `STRATA_VK_MODEL` the same checks run on real
 expert slices (Q4_K gate/up and Q8_0 down, experts 0 and 127), worst relative error **2.4e-6** and **3.9e-6**. The
 resident-set ranking has its own host test. The token ids are identical to the all-GPU path on a 128-token greedy
 decode and a 64-token sampled decode, with the first-slots set and with a profile (the ids diverged while a profile
@@ -754,10 +796,10 @@ preload bug copied the wrong expert; that was caught by this test and fixed). Th
 `--cpu-experts` and a profile, and the default all-GPU path is still 4/4. The batched prompt's ids were identical to
 the serial path for the batch test's 1, 31, 32, 33, 64 and 200-token prompts, and to the all-GPU batch path for the
 1,022-token prompt at batch 256 and 32. `ctest` with the model and the mmproj is **27/27** (25 passed, 2 draft/spec
-tests skipped), 1087.35 s: the batch test 357 s (including its CPU-batch and adaptive models) and
+tests skipped), 1060.32 s: the batch test 347 s (including its CPU-batch and adaptive models) and
 `tools/cpu_experts_check.py` (128 greedy, 64 sampled, their adaptive variants, and the 1,022-token batch 256 prompt,
-writing and using a profile) 525 s. After the P3 flag fix the parity test was re-run with the explicit `--adaptive`
-invocation and passed in 613.92 s; the product code was unchanged. The adaptive preload's forced-pick placement and
+writing and using a profile) 514 s. The earlier P3 flag fix re-ran the parity test with the explicit `--adaptive`
+invocation (613.92 s) before the SIMD change. The adaptive preload's forced-pick placement and
 the adaptive 128/64 ids are in those tests.
 
 **Limits.** The tier runs serial decode and a batched prompt's grouped MoE; a call below the batch threshold or a

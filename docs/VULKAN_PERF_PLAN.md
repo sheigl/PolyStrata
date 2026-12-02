@@ -98,6 +98,51 @@ all-GPU path and the four text goldens stay byte-identical throughout; every new
 MTP, vision) is opt-in until the measurement supports otherwise. The measured negative results (the W3 prefetch, the
 W4 batched verify, the all-GPU miss copies) stay in the docs as limits.
 
+### Workstream B status (implemented 2026-12-02, uncommitted, awaiting review)
+
+The Q4_K/Q8_0/Q5_0/Q6_K expert dot has an AVX-512 kernel: one weight row is dequantized once into a 32/256-float
+block, then up to four activation rows are accumulated in 16 float lanes each (Q4_K/Q6_K and F32 too).  The three
+public products (`cpu_expert_dot`, `cpu_expert_dot4`, `cpu_expert_dot_row`) dispatch through
+`__builtin_cpu_supports("avx512f"/"avx512bw"/"avx512vl"/"fma")`; the scalar functions are exported and remain the
+fallback for every other CPU.  The target attribute means the binary needs no `-march=native` and runs on a CPU
+without AVX-512; no AVX2-specific kernel was added (AVX2-only CPUs take the scalar path).  The SIMD lane order is not
+the scalar order: the tests compare SIMD against scalar at 2e-5 relative for the dots (no dot exceeded it) and 3e-4
+for the full synthetic F32 expert (worst **2.75e-4 / 2478 ulp**, the 128-term down sum amplifying the per-dot
+difference); the real Q4_K/Q8_0 slices are within **7.6e-7 / 1.0e-6** of the double reference.
+
+Microbenchmark (`strata_vulkan_expert_cpu_test --bench`, synthetic blocks at the model's k, Xeon Silver 4210):
+
+| Shape | Scalar | AVX-512 | Speedup |
+| --- | ---: | ---: | ---: |
+| Q4_K gate/up, 4 weight rows (serial dot4) | 15,584 ns (3,896 ns/row) | 14,402 ns (3,600 ns/row) | 0.66-1.08x (run-dependent; no real gain) |
+| Q4_K gate/up, 1 weight row x 4 compact rows (batch) | 8,223 ns (2,056 ns/row) | 4,412 ns (1,103 ns/row) | 1.86x |
+| Q8_0 down, 4 weight rows (serial dot4) | 3,650 ns (913 ns/row) | 2,136 ns (534 ns/row) | 1.71x |
+| Q8_0 down, 1 weight row x 4 compact rows (batch) | 1,776 ns (444 ns/row) | 639 ns (160 ns/row) | 2.78x |
+
+Prompt, 1,022 tokens, Xeon 4210 + RX 580 (scalar figures from the approved CPU tier; SIMD this tree):
+
+| Configuration | Scalar | SIMD | CPU product |
+| --- | ---: | ---: | ---: |
+| batch 256, same-prompt profile | 43.69 s (23.39 tok/s) | 43.21 s (23.65) | 8.84 -> 6.34 s |
+| batch 256, cross-prompt profile | 67.48 s (15.14) | 58.65 s (17.43) | 39.64 -> 31.92 s |
+| batch 32, same-prompt profile | 60.57 s (16.87) | 54.23 s (18.85) | 25.71 -> 18.93 s |
+| batch 32, cross-prompt profile | 90.69 s (11.27) | 76.11 s (13.43) | 59.01 -> 42.88 s |
+
+At `--cpu-threads 32` the four prompt rows measured 23.77/17.45 (batch 256 same/cross) and 19.04/13.61 (batch 32),
+CPU products 6.25/32.01 and 18.37/43.05 s, 0.2-1.4% above the 40-thread default.  The 128 greedy SIMD thread sweep is
+8/16/20/32/40 = 5.05/6.70/7.23/7.98/7.83 tok/s (CPU 124.5/81.9/71.5/57.4/58.4 ms); 32 remains best. All-GPU remains 13.44 tok/s at batch
+256 and 4.25 at batch 32. Decode with the cross-prompt profile: 128 greedy
+7.40 -> 7.98 tok/s at 32 threads (7.30 -> 7.83 at 40); 64 sampled 7.52 -> 7.43 at 32 (within run variance; CPU
+products 74.9 -> 69.7 ms) and 7.05 -> 7.35 at 40; decode CPU products 65.3/66.7 -> 57.4/58.4 ms. The six-prompt batch
+test and the 128/64 ids match; CPU-mode text goldens 4/4; default goldens 4/4.
+
+The SIMD gains are modest because the scalar dequantizer still dominates Q4_K/Q6_K (the serial dot4 shape is only
+1.08x) and the CPU product overlaps the resident GPU submission at batch 256 (the same-prompt 8.84 s is mostly
+hidden, so the wall moves 1%). The batch compact shape pays more (1.86-2.78x) and the batch-32 prompt wall gains
+10-16%. Full `ctest` with model+mmproj 27/27 (25 passed, 2 skipped), 1060.32 s (batch 347 s, parity 514 s).
+Remaining: an AVX2 kernel for older CPUs, a vectorized Q4_K/Q6_K dequantizer, and the dense FFN/front (workstream D)
+for the rest.
+
 ### Workstream A status (implemented 2026-12-02, uncommitted, awaiting review)
 
 `--cpu-adaptive` (opt-in, needs `--cpu-experts`) now collects the prompt's own per-layer router picks during the

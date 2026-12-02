@@ -8,6 +8,13 @@
 #include <stdexcept>
 #include <string>
 
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#define STRATA_CPU_X86_SIMD 1
+#include <immintrin.h>
+#else
+#define STRATA_CPU_X86_SIMD 0
+#endif
+
 namespace strata::vk {
 namespace {
 
@@ -64,7 +71,7 @@ void q4_k_scale_min(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
 // One, four or eight rows against x.  Every row accumulates its terms in the same order whatever R is, so a
 // four-row call gives exactly the bits of four one-row calls; cpu_expert_dot is the R == 1 instance.
 template <int R>
-void dot_rows(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k, float* out) {
+void scalar_dot_rows(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k, float* out) {
     float sum[R];
     for (int r = 0; r < R; ++r) sum[r] = 0.0f;
     switch (type) {
@@ -190,7 +197,7 @@ void dot_rows(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const 
 // One weight row against R activation rows.  The per-row accumulation order is dot_rows' own, so each out[r] is bit
 // for bit the one-row product; only the weight decode is shared.
 template <int R>
-void dot_row_x(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t k, float* out) {
+void scalar_dot_row_x(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t k, float* out) {
     float sum[R];
     for (int r = 0; r < R; ++r) sum[r] = 0.0f;
     switch (type) {
@@ -301,6 +308,147 @@ void dot_row_x(CpuExpertType type, const uint8_t* row, const float* x, uint32_t 
     for (int r = 0; r < R; ++r) out[r] = sum[r];
 }
 
+#if STRATA_CPU_X86_SIMD
+
+// The GGUF block dequantizers, in the same formulas and order as the scalar dots.  They fill a small float block once;
+// the AVX-512 dot then reads it for up to four activation rows.
+void dequant_q8_block(const uint8_t* block, float* w) {
+    const float d = half_to_float(static_cast<uint16_t>(block[0] | (block[1] << 8)));
+    const int8_t* q = reinterpret_cast<const int8_t*>(block + 2);
+    for (int i = 0; i < 32; ++i) w[i] = d * static_cast<float>(q[i]);
+}
+
+void dequant_q5_block(const uint8_t* block, float* w) {
+    const float d = half_to_float(static_cast<uint16_t>(block[0] | (block[1] << 8)));
+    uint32_t qh = 0;
+    std::memcpy(&qh, block + 2, sizeof(qh));
+    for (int j = 0; j < 16; ++j) {
+        const int lo = static_cast<int>((block[6 + j] & 0xFu) | (((qh >> j) & 1u) << 4)) - 16;
+        const int hi = static_cast<int>((block[6 + j] >> 4) | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+        w[j] = d * static_cast<float>(lo);
+        w[16 + j] = d * static_cast<float>(hi);
+    }
+}
+
+void dequant_q4k_block(const uint8_t* block, float* w) {
+    const float d = half_to_float(static_cast<uint16_t>(block[0] | (block[1] << 8)));
+    const float dmin = half_to_float(static_cast<uint16_t>(block[2] | (block[3] << 8)));
+    for (int j = 0; j < 8; ++j) {
+        uint8_t sc = 0, mn = 0;
+        q4_k_scale_min(j, block + 4, sc, mn);
+        const bool high = (j & 1) != 0;
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t byte = block[16 + (j / 2) * 32 + l];
+            const int q = high ? (byte >> 4) : (byte & 0xF);
+            w[j * 32 + l] = d * static_cast<float>(sc) * static_cast<float>(q) - dmin * static_cast<float>(mn);
+        }
+    }
+}
+
+void dequant_q6k_block(const uint8_t* block, float* w) {
+    const uint8_t* ql = block;
+    const uint8_t* qh = block + 128;
+    const int8_t* sc = reinterpret_cast<const int8_t*>(block + 192);
+    const float d = half_to_float(static_cast<uint16_t>(block[208] | (block[209] << 8)));
+    for (int hf = 0; hf < 2; ++hf) {
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = static_cast<int>((ql[l] & 0xFu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql[l + 32] & 0xFu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            const uint32_t base = hf * 128;
+            w[base + l] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            w[base + 32 + l] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            w[base + 64 + l] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            w[base + 96 + l] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
+// The AVX-512 kernel: one weight row decoded once, up to four activation rows accumulated in 16 float lanes each.
+// The lane order is not the scalar order, so its result is within rounding of the scalar dot, not bit-equal.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx2,fma")))
+void avx512_dot_row_x(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t rows,
+                      uint32_t k, float* out) {
+    __m512 acc[4];
+    for (int r = 0; r < 4; ++r) acc[r] = _mm512_setzero_ps();
+    float tail[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    alignas(64) float w[256];
+
+#define STRATA_DOT_CHUNKS(W, OFF, N)                                                                    \
+    do {                                                                                               \
+        for (uint32_t chunk = 0; chunk < (N); chunk += 16) {                                           \
+            const __m512 wv = _mm512_loadu_ps((W) + chunk);                                            \
+            for (uint32_t r = 0; r < rows; ++r) {                                                      \
+                const __m512 xv =                                                                      \
+                    _mm512_loadu_ps(x + static_cast<uint64_t>(r) * x_stride + (OFF) + chunk);           \
+                acc[r] = _mm512_fmadd_ps(wv, xv, acc[r]);                                              \
+            }                                                                                          \
+        }                                                                                              \
+    } while (0)
+
+    switch (type) {
+        case CpuExpertType::F32: {
+            const float* wf = reinterpret_cast<const float*>(row);
+            const uint32_t nv = k & ~15u;
+            STRATA_DOT_CHUNKS(wf, 0, nv);
+            for (uint32_t i = nv; i < k; ++i) {
+                const float wv = wf[i];
+                for (uint32_t r = 0; r < rows; ++r) tail[r] += wv * x[static_cast<uint64_t>(r) * x_stride + i];
+            }
+            break;
+        }
+        case CpuExpertType::Q8_0:
+            for (uint32_t b = 0; b < k / 32; ++b) {
+                dequant_q8_block(row + static_cast<size_t>(b) * 34, w);
+                STRATA_DOT_CHUNKS(w, b * 32, 32);
+            }
+            break;
+        case CpuExpertType::Q5_0:
+            for (uint32_t b = 0; b < k / 32; ++b) {
+                dequant_q5_block(row + static_cast<size_t>(b) * 22, w);
+                STRATA_DOT_CHUNKS(w, b * 32, 32);
+            }
+            break;
+        case CpuExpertType::Q4_K:
+            for (uint32_t b = 0; b < k / 256; ++b) {
+                dequant_q4k_block(row + static_cast<size_t>(b) * 144, w);
+                STRATA_DOT_CHUNKS(w, b * 256, 256);
+            }
+            break;
+        case CpuExpertType::Q6_K:
+            for (uint32_t b = 0; b < k / 256; ++b) {
+                dequant_q6k_block(row + static_cast<size_t>(b) * 210, w);
+                STRATA_DOT_CHUNKS(w, b * 256, 256);
+            }
+            break;
+    }
+#undef STRATA_DOT_CHUNKS
+
+    alignas(64) float lanes[16];
+    for (uint32_t r = 0; r < rows; ++r) {
+        _mm512_store_ps(lanes, acc[r]);
+        float sum = tail[r];
+        for (int i = 0; i < 16; ++i) sum += lanes[i];
+        out[r] = sum;
+    }
+}
+
+bool cpu_simd_avx512() {
+    static const bool available = [] {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+               __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
+    }();
+    return available;
+}
+
+#endif  // STRATA_CPU_X86_SIMD
+
 float gelu_tanh(float g) {
     return 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));
 }
@@ -391,18 +539,57 @@ uint64_t cpu_expert_row_bytes(CpuExpertType type, uint32_t k) {
     return 0;
 }
 
-float cpu_expert_dot(CpuExpertType type, const uint8_t* row, const float* x, uint32_t k) {
+float cpu_expert_dot_scalar(CpuExpertType type, const uint8_t* row, const float* x, uint32_t k) {
     if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot has a null pointer");
     float out = 0.0f;
-    dot_rows<1>(type, row, 0, x, k, &out);
+    scalar_dot_rows<1>(type, row, 0, x, k, &out);
     return out;
+}
+
+void cpu_expert_dot4_scalar(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k,
+                            float out[4]) {
+    if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot4 has a null pointer");
+    if (row_bytes == 0) throw std::runtime_error("CPU expert dot4 has no row stride");
+    scalar_dot_rows<4>(type, row, row_bytes, x, k, out);
+}
+
+void cpu_expert_dot_row_scalar(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride,
+                               uint32_t rows, uint32_t k, float out[4]) {
+    if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot row has a null pointer");
+    if (rows == 0 || rows > 4) throw std::runtime_error("CPU expert dot row needs 1..4 rows");
+    if (x_stride < k) throw std::runtime_error("CPU expert dot row has a narrow stride");
+    switch (rows) {
+        case 1: scalar_dot_row_x<1>(type, row, x, x_stride, k, out); break;
+        case 2: scalar_dot_row_x<2>(type, row, x, x_stride, k, out); break;
+        case 3: scalar_dot_row_x<3>(type, row, x, x_stride, k, out); break;
+        case 4: scalar_dot_row_x<4>(type, row, x, x_stride, k, out); break;
+    }
+}
+
+float cpu_expert_dot(CpuExpertType type, const uint8_t* row, const float* x, uint32_t k) {
+#if STRATA_CPU_X86_SIMD
+    if (row != nullptr && x != nullptr && cpu_simd_avx512()) {
+        float out = 0.0f;
+        avx512_dot_row_x(type, row, x, 0, 1, k, &out);
+        return out;
+    }
+#endif
+    return cpu_expert_dot_scalar(type, row, x, k);
 }
 
 void cpu_expert_dot4(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k,
                      float out[4]) {
     if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot4 has a null pointer");
     if (row_bytes == 0) throw std::runtime_error("CPU expert dot4 has no row stride");
-    dot_rows<4>(type, row, row_bytes, x, k, out);
+#if STRATA_CPU_X86_SIMD
+    if (cpu_simd_avx512()) {
+        for (uint32_t r = 0; r < 4; ++r) {
+            avx512_dot_row_x(type, row + static_cast<uint64_t>(r) * row_bytes, x, 0, 1, k, &out[r]);
+        }
+        return;
+    }
+#endif
+    cpu_expert_dot4_scalar(type, row, row_bytes, x, k, out);
 }
 
 void cpu_expert_dot_row(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t rows,
@@ -410,12 +597,13 @@ void cpu_expert_dot_row(CpuExpertType type, const uint8_t* row, const float* x, 
     if (row == nullptr || x == nullptr) throw std::runtime_error("CPU expert dot row has a null pointer");
     if (rows == 0 || rows > 4) throw std::runtime_error("CPU expert dot row needs 1..4 rows");
     if (x_stride < k) throw std::runtime_error("CPU expert dot row has a narrow stride");
-    switch (rows) {
-        case 1: dot_row_x<1>(type, row, x, x_stride, k, out); break;
-        case 2: dot_row_x<2>(type, row, x, x_stride, k, out); break;
-        case 3: dot_row_x<3>(type, row, x, x_stride, k, out); break;
-        case 4: dot_row_x<4>(type, row, x, x_stride, k, out); break;
+#if STRATA_CPU_X86_SIMD
+    if (cpu_simd_avx512()) {
+        avx512_dot_row_x(type, row, x, x_stride, rows, k, out);
+        return;
     }
+#endif
+    cpu_expert_dot_row_scalar(type, row, x, x_stride, rows, k, out);
 }
 
 void cpu_expert_batch(CpuExpertPool& pool, CpuExpertType gu_type, CpuExpertType down_type, uint32_t n_embd,

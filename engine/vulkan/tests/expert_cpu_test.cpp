@@ -1,15 +1,17 @@
 // expert_cpu_test.cpp - the CPU expert kernels against independent double decodes of the GGUF blocks.
 //
 // Every block decoder here is written from the format (ggml's dequantize_row_* layout) in double, and the synthetic
-// part builds its own blocks, so the kernel is not checked against a second copy of itself.  The four-row product is
-// checked bit for bit against four one-row products, and the whole expert (gate/up, tanh-GELU, down) against the
-// double decode, including the weighted top-k sum the model's moe_sum performs.  With STRATA_VK_MODEL set, the same
+// part builds its own blocks, so the kernel is not checked against a second copy of itself.  The dispatched SIMD
+// product is checked against the scalar product within an explicit relative/ulp tolerance (2e-5 for a dot, 3e-4 for
+// the full expert), and the whole expert (gate/up, tanh-GELU, down) against the double decode, including the weighted
+// top-k sum the model's moe_sum performs.  With STRATA_VK_MODEL set, the same
 // checks run on real expert slices read from the file's preload bytes.
 #include "expert_cpu.hpp"
 
 #include "gguf.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -166,6 +168,26 @@ bool close(double got, double want, double tol = 3e-5) {
     return std::fabs(got - want) <= tol * std::max(1.0, std::fabs(want));
 }
 
+// The SIMD path's lane order is not the scalar order; these compare the two within an explicit relative tolerance and
+// track the worst relative and ulp difference over the whole run.
+double worst_simd_rel = 0.0;
+long long worst_simd_ulp = 0;
+
+long long ordered_bits(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    return (u & 0x80000000u) != 0 ? -static_cast<long long>(u & 0x7FFFFFFFu) : static_cast<long long>(u);
+}
+
+bool simd_close(float got, float scalar, double tol = 2e-5) {
+    const double rel = std::fabs(static_cast<double>(got) - static_cast<double>(scalar)) /
+                       std::max(1.0, std::fabs(static_cast<double>(scalar)));
+    const long long ulp = ordered_bits(got) - ordered_bits(scalar);
+    worst_simd_rel = std::max(worst_simd_rel, rel);
+    worst_simd_ulp = std::max(worst_simd_ulp, ulp < 0 ? -ulp : ulp);
+    return rel <= tol;
+}
+
 double ref_gelu(double g) {
     return 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
 }
@@ -248,13 +270,14 @@ bool check_synthetic_type(CpuExpertType type, uint32_t k, std::mt19937& rng) {
     strata::vk::cpu_expert_dot4(type, rows.data(), row_bytes, x.data(), k, four);
     bool ok = true;
     for (int r = 0; r < 4; ++r) {
-        const float one = strata::vk::cpu_expert_dot(type, rows.data() + static_cast<size_t>(r) * row_bytes,
-                                                    x.data(), k);
-        if (std::memcmp(&one, &four[r], sizeof(float)) != 0) {
-            std::printf("FAIL four-row product %d differs from the one-row product\n", r);
+        const uint8_t* const row = rows.data() + static_cast<size_t>(r) * row_bytes;
+        const float one = strata::vk::cpu_expert_dot(type, row, x.data(), k);
+        const float one_scalar = strata::vk::cpu_expert_dot_scalar(type, row, x.data(), k);
+        if (!simd_close(four[r], one_scalar) || !simd_close(one, one_scalar)) {
+            std::printf("FAIL four-row product %d differs from the scalar one-row product\n", r);
             ok = false;
         }
-        const double want = ref_dot(type, rows.data() + static_cast<size_t>(r) * row_bytes, x);
+        const double want = ref_dot(type, row, x);
         if (!close(one, want)) {
             std::printf("FAIL dot row %d: %.9g vs double %.9g\n", r, one, want);
             ok = false;
@@ -271,9 +294,10 @@ bool check_synthetic_type(CpuExpertType type, uint32_t k, std::mt19937& rng) {
             float multi[4];
             strata::vk::cpu_expert_dot_row(type, rows.data(), x4.data(), stride, nr, k, multi);
             for (uint32_t r = 0; r < nr; ++r) {
-                const float one = strata::vk::cpu_expert_dot(type, rows.data(), x4.data() + r * stride, k);
-                if (std::memcmp(&one, &multi[r], sizeof(float)) != 0) {
-                    std::printf("FAIL dot row x%u row %u differs from the one-row product\n", nr, r);
+                const float one_scalar =
+                    strata::vk::cpu_expert_dot_scalar(type, rows.data(), x4.data() + r * stride, k);
+                if (!simd_close(multi[r], one_scalar)) {
+                    std::printf("FAIL dot row x%u row %u differs from the scalar one-row product\n", nr, r);
                     ok = false;
                 }
             }
@@ -314,6 +338,29 @@ bool check_synthetic_expert(CpuExpertType gu_type, CpuExpertType down_type, uint
         return false;
     }
 
+    bool ok = true;
+    // The scalar expert, for the SIMD-vs-scalar tolerance.  It is the same float formulas with the scalar dots.
+    std::vector<float> act_scalar(e_ff), out_scalar(n_embd);
+    for (uint32_t r = 0; r < e_ff; ++r) {
+        const float g = strata::vk::cpu_expert_dot_scalar(gu_type, gu.data() + static_cast<size_t>(r) * gu_row,
+                                                          x.data(), n_embd);
+        const float u = strata::vk::cpu_expert_dot_scalar(
+            gu_type, gu.data() + static_cast<size_t>(e_ff + r) * gu_row, x.data(), n_embd);
+        const float gelu = 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+        act_scalar[r] = gelu * u;
+    }
+    for (uint32_t r = 0; r < n_embd; ++r) {
+        out_scalar[r] = strata::vk::cpu_expert_dot_scalar(down_type, down.data() + static_cast<size_t>(r) * down_row,
+                                                          act_scalar.data(), e_ff);
+        // The full expert amplifies a per-dot difference through the 128/256-term down sum; the dot-level tolerance is
+        // 2e-5, and the full output's is 3e-4 (the same gate the double reference uses for the synthetic expert).
+        if (!simd_close(out[r], out_scalar[r], 3e-4)) {
+            std::printf("FAIL expert row %u differs from the scalar expert: %.9g vs %.9g\n", r, out[r],
+                        out_scalar[r]);
+            ok = false;
+        }
+    }
+
     // Independent straight reference: dequantize gate/up and down, tanh-GELU, then the row products.
     std::vector<double> act(e_ff);
     for (uint32_t r = 0; r < e_ff; ++r) {
@@ -322,7 +369,6 @@ bool check_synthetic_expert(CpuExpertType gu_type, CpuExpertType down_type, uint
         const double gelu = 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g)));
         act[r] = gelu * u;
     }
-    bool ok = true;
     for (uint32_t r = 0; r < n_embd; ++r) {
         const std::vector<double> w = dequant(down_type, down.data() + static_cast<size_t>(r) * down_row, e_ff);
         double want = 0.0;
@@ -391,8 +437,9 @@ bool check_real_model(const char* path, std::mt19937& rng) {
             for (uint32_t j = 0; j < 4; ++j) {
                 const uint8_t* row = gu.data() + static_cast<uint64_t>(first + j) * gu_row;
                 const float one = strata::vk::cpu_expert_dot(gu_type, row, x.data(), n_embd);
-                if (std::memcmp(&one, &four[j], sizeof(float)) != 0) {
-                    std::printf("real: expert %u dot4 row %u differs from dot\n", expert, first + j);
+                const float one_scalar = strata::vk::cpu_expert_dot_scalar(gu_type, row, x.data(), n_embd);
+                if (!simd_close(one, one_scalar) || !simd_close(four[j], one_scalar)) {
+                    std::printf("real: expert %u dot4 row %u differs from the scalar dot\n", expert, first + j);
                     ok = false;
                 }
                 const double want = ref_dot(gu_type, row, x);
@@ -434,7 +481,64 @@ bool check_real_model(const char* path, std::mt19937& rng) {
 
 }  // namespace
 
-int main() {
+// The SIMD-vs-scalar microbenchmark (`--bench`): four weight rows (the serial dot4 shape) and one weight row against
+// four activation rows (the batch compact shape), on synthetic Q4_K gate/up and Q8_0 down blocks at the model's k.
+bool bench() {
+    std::mt19937 rng(0xb3c4u);
+    struct Case {
+        CpuExpertType type;
+        uint32_t k;
+        const char* name;
+        int iters;
+    };
+    const Case cases[] = {{CpuExpertType::Q4_K, 2816, "Q4_K gate/up", 2000},
+                          {CpuExpertType::Q8_0, 704, "Q8_0 down", 5000}};
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const Case& c : cases) {
+        const size_t row = static_cast<size_t>(strata::vk::cpu_expert_row_bytes(c.type, c.k));
+        std::vector<uint8_t> w(4 * row);
+        fill_random(c.type, w, rng);
+        std::vector<float> x(static_cast<size_t>(4) * (c.k + 4));
+        for (auto& v : x) v = nd(rng);
+        float out[4];
+        volatile float sink = 0.0f;
+        const auto time_ns = [&](auto&& fn) -> double {
+            fn();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < c.iters; ++i) sink = sink + fn();
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::nano>(t1 - t0).count() / c.iters;
+        };
+        const auto dot4_scalar = [&] {
+            strata::vk::cpu_expert_dot4_scalar(c.type, w.data(), row, x.data(), c.k, out);
+            return out[0] + out[1] + out[2] + out[3];
+        };
+        const auto dot4_simd = [&] {
+            strata::vk::cpu_expert_dot4(c.type, w.data(), row, x.data(), c.k, out);
+            return out[0] + out[1] + out[2] + out[3];
+        };
+        const auto row_scalar = [&] {
+            strata::vk::cpu_expert_dot_row_scalar(c.type, w.data(), x.data(), c.k + 4, 4, c.k, out);
+            return out[0] + out[1] + out[2] + out[3];
+        };
+        const auto row_simd = [&] {
+            strata::vk::cpu_expert_dot_row(c.type, w.data(), x.data(), c.k + 4, 4, c.k, out);
+            return out[0] + out[1] + out[2] + out[3];
+        };
+        const double s4 = time_ns(dot4_scalar), v4 = time_ns(dot4_simd);
+        const double sr = time_ns(row_scalar), vr = time_ns(row_simd);
+        std::printf("bench %-13s k=%u: dot4 scalar %8.0f ns (4 rows, %.1f ns/row), SIMD %8.0f ns (%.1f ns/row), "
+                    "%.2fx\n",
+                    c.name, c.k, s4, s4 / 4.0, v4, v4 / 4.0, s4 / std::max(1.0, v4));
+        std::printf("bench %-13s k=%u: row4 scalar %8.0f ns (4 compact rows, %.1f ns/row), SIMD %8.0f ns (%.1f "
+                    "ns/row), %.2fx\n",
+                    c.name, c.k, sr, sr / 4.0, vr, vr / 4.0, sr / std::max(1.0, vr));
+    }
+    return true;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench() ? 0 : 1;
     bool ok = true;
     std::mt19937 rng(0x5eed1234u);
     const std::vector<float> ones(256, 1.0f);
@@ -681,6 +785,9 @@ int main() {
         std::printf("real: STRATA_VK_MODEL is unset; the synthetic checks above are the whole run\n");
     }
 
+    if (worst_simd_rel > 5e-4) ok = false;
+    std::printf("SIMD vs scalar: worst relative %.2e, worst %lld ulp (dot tolerance 2e-5, full expert 3e-4)\n",
+                worst_simd_rel, worst_simd_ulp);
     std::printf("%s\n", ok ? "PASSED" : "FAILED");
     return ok ? 0 : 1;
 }

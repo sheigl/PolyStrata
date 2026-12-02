@@ -65,16 +65,24 @@ uint64_t cpu_expert_row_bytes(CpuExpertType type, uint32_t k);
 // One weight row of GGUF blocks against one activation row: the product the Vulkan matvec computes, in float.
 float cpu_expert_dot(CpuExpertType type, const uint8_t* row, const float* x, uint32_t k);
 
-// Four weight rows (`row_bytes` apart) against one activation row.  Each value is bit for bit the one-row product, and
-// the tests check that; the four rows share one pass over x.
+// Four weight rows (`row_bytes` apart) against one activation row.  The four rows share one pass over x.
 void cpu_expert_dot4(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k,
                      float out[4]);
 
-// One weight row against up to four activation rows, `x_stride` floats apart: out[r] is the one-row product for row r
-// (bit for bit, its terms in the same order).  The weight row is decoded once, so an expert's group of compact rows
-// reads each of its weight rows once instead of once a row.
+// One weight row against up to four activation rows, `x_stride` floats apart: out[r] is the one-row product for row r.
+// The weight row is decoded once, so an expert's group of compact rows reads each of its weight rows once instead of
+// once a row.  The AVX-512 path accumulates in 16 lanes, so its values are within a few ulp of the scalar path's, not
+// bit-equal; the scalar functions below are the fallback and the test's comparison.
 void cpu_expert_dot_row(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride, uint32_t rows,
                         uint32_t k, float out[4]);
+
+// The scalar fallback, callable directly for the SIMD-vs-scalar tests and the microbenchmark.  The normal functions
+// above dispatch to AVX-512 when the CPU has it and to these otherwise.
+float cpu_expert_dot_scalar(CpuExpertType type, const uint8_t* row, const float* x, uint32_t k);
+void cpu_expert_dot4_scalar(CpuExpertType type, const uint8_t* row, uint64_t row_bytes, const float* x, uint32_t k,
+                            float out[4]);
+void cpu_expert_dot_row_scalar(CpuExpertType type, const uint8_t* row, const float* x, uint32_t x_stride,
+                               uint32_t rows, uint32_t k, float out[4]);
 
 // One expert's several activation rows, for the batched prompt's compact rows: `rows` rows of x at `x_stride`
 // (floats between rows) through the same gate/up, tanh-GELU and down, each row's n_embd values written at `out_stride`.
