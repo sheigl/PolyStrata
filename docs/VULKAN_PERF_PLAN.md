@@ -13,24 +13,26 @@ card idle unless noted. The llama.cpp baseline is the current llama-swap entry
 
 | Workload | llama.cpp | Our engine, fair | Our engine, upper bound |
 | --- | ---: | ---: | ---: |
-| 1,019–1,022-token prompt, `--prompt-batch 256` | **60.14 tok/s** | 15.14 tok/s (CPU misses, cross-prompt profile) | 23.39 tok/s (same-prompt profile) |
-| 1,022-token prompt, `--prompt-batch 32` | — | 11.27 tok/s | 16.87 tok/s |
-| Decode, 128 greedy tokens | **20.38 tok/s** (MTP 73/107 accepted) | 7.23 tok/s (CPU misses, cross-prompt) | 10.66–11.56 tok/s (same-prompt) |
+| 1,019–1,022-token prompt, `--prompt-batch 256` | **60.14 tok/s** | 19.61 tok/s (CPU misses, cross-prompt profile, after B+D) | 27.44 tok/s (same-prompt profile) |
+| 1,022-token prompt, `--prompt-batch 32` | — | 14.41 tok/s | 20.53 tok/s |
+| Decode, 128 greedy tokens | **20.38 tok/s** (MTP 73/107 accepted) | 7.98 tok/s (CPU misses, cross-prompt, AVX-512) | 10.66–11.56 tok/s (oracle same-prompt; the adaptive set is a measured negative) |
 
-The all-GPU path is 13.44 tok/s prompt at batch 256, 4.25 at batch 32, and 6.34 tok/s decode. The CPU-miss tier is
-the first real win: no expert weight crosses PCIe, and the compact x/output traffic is 0.3–0.6 GB a prompt against
+The all-GPU path is 14.71 tok/s prompt at batch 256 after D (13.44 before), and 6.34 tok/s decode. The CPU-miss tier
+is the first real win: no expert weight crosses PCIe, and the compact x/output traffic is 0.3–0.6 GB a prompt against
 35.1 GB (batch 256) / 170.9 GB (batch 32) of all-GPU expert gathers and copies.
 
-The remaining cost is concentrated in:
+The remaining cost after B and D (CPU batch-256 same-prompt, 37.24 s) is concentrated in:
 
-- **The CPU expert product** — 8.84 s of the 43.69 s same-prompt batch-256 wall, and 25.71 s of the 90.69 s batch-32
-  cross-prompt wall. It is scalar: one weight row decoded once for up to four compact rows, no AVX-512/NUMA path.
-- **The resident set is static.** A cross-prompt profile is the fair figure; the same-prompt profile is an
-  oracle-like upper bound. Nothing adapts the set to the request's own picks.
-- **The dense FFN and front** — 13.11 s + 7.62 s of the 43.69 s prompt wall (20.7 ms a token), on the scalar fp32
-  grouped GEMMs.
-- **MTP is not in the loop.** llama.cpp's 20.38 decode includes 68% accepted drafts; our W4 speculation is opt-in and
-  was measured slower, and it is currently refused with `--cpu-experts`.
+- **The expert tier — 21.37 s (57%)**: the CPU products 6.65 s and the resident GPU work ~14.7 s. The AVX-512 kernel
+  (B) cut the CPU product from 8.84 s; the compact shape gains 1.86–2.78x, the serial four-weight-row shape gains
+  nothing (0.66–1.08x, the Q4_K/Q6_K dequantizer is still scalar).
+- **The dense front + FFN — 14.20 s (38%)**: 5.97 s + 8.23 s after the group-32 tiling (D), down from 7.62 + 13.11 s.
+  The grouped GEMM is instruction-bound (0.2–2.6 GB/s of weight traffic) and still one workgroup per row, 64 threads.
+- **The gather — 4.12 s (11%)**, the attention 1.40 s (3.8%), the head 0.06 s.
+- **MTP and the adaptive set are measured negatives.** C: 78.6–88.5% acceptance but 8–9% slower (the sequential verify
+  forwards the same rows; the batched 4-row verify does not amortize; the draft costs 226 MiB of resident cache).
+  A: the prompt-only hot set is 41–46% resident after a short prompt and the 5 GB preload costs 6–9 s (break-even
+  ~300–500 decode tokens). Both stay opt-in/off.
 
 ## Goal and rules
 
@@ -98,7 +100,7 @@ all-GPU path and the four text goldens stay byte-identical throughout; every new
 MTP, vision) is opt-in until the measurement supports otherwise. The measured negative results (the W3 prefetch, the
 W4 batched verify, the all-GPU miss copies) stay in the docs as limits.
 
-### Workstream D status (implemented 2026-12-02, uncommitted, awaiting review)
+### Workstream D status (committed 2f3a0c0d5, approved 2026-12-02)
 
 The grouped GEMMs' token group (`TOKENS`) is a specialization constant; the model uses **32 for Q4_K/Q8_0/F32 and 8
 for Q6_K** (`--dense-tokens` overrides; the serial path never uses the grouped GEMM).  The experts' compact grouped
@@ -125,7 +127,7 @@ draft/spec checks skipped, 1043.18 s; batch test 348 s, parity 492 s.  Remaining
 next gain is the expert side; a per-tile workgroup mapping or a vectorized decode inside the grouped shader would be
 the dense follow-up.  No VRAM change; the batch path is opt-in and the serial path is unchanged.
 
-### Workstream C status (implemented 2026-12-02, uncommitted, awaiting review)
+### Workstream C status (committed 365f1f50f, approved 2026-12-02; measured negative)
 
 `--cpu-experts` now runs with `--spec`; the target's verify rows (sequential `forward` or `verify_batch`) use the same
 CPU-miss tier, the draft's step and the accepted hidden/keep semantics are unchanged, and the draft's 226 MiB
@@ -170,7 +172,7 @@ Remaining: the draft's 226 MiB cache cost, the sequential verify's lack of extra
 11-12 extra rows, the CPU share at the smaller cache, and no speed win.  Sampled acceptance and interactive
 speculative turns remain out of scope.
 
-### Workstream B status (implemented 2026-12-02, uncommitted, awaiting review)
+### Workstream B status (committed dd7cb9e5b, approved 2026-12-02)
 
 The Q4_K/Q8_0/Q5_0/Q6_K expert dot has an AVX-512 kernel: one weight row is dequantized once into a 32/256-float
 block, then up to four activation rows are accumulated in 16 float lanes each (Q4_K/Q6_K and F32 too).  The three
@@ -215,7 +217,7 @@ hidden, so the wall moves 1%). The batch compact shape pays more (1.86-2.78x) an
 Remaining: an AVX2 kernel for older CPUs, a vectorized Q4_K/Q6_K dequantizer, and the dense FFN/front (workstream D)
 for the rest.
 
-### Workstream A status (implemented 2026-12-02, uncommitted, awaiting review)
+### Workstream A status (committed 60a4e20d9, approved 2026-12-02; measured negative)
 
 `--cpu-adaptive` (opt-in, needs `--cpu-experts`) now collects the prompt's own per-layer router picks during the
 prefill, ranks them after the prompt, and preloads each layer's top `slots` before the first decode token.  The
